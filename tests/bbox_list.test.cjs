@@ -708,3 +708,175 @@ test('a resized shape is matched to its box by name when other boxes are not dra
   assert.equal(next.boxes[0].annotation_extent.time_end_sec, 5, 'the box in another band is untouched');
   assert.equal(next.boxes[1].annotation_extent.time_end_sec, 1.5);
 });
+
+// A sperm whale dashboard: the main plot shows 0.6-24 kHz (in kHz), and the box was drawn on a wider
+// spectrogram, 15.09-60.97 kHz. The main plot shows it cut off at 24 kHz.
+const WIDE = { type: 'time_freq_box', time_start_sec: 4, time_end_sec: 8, freq_min_hz: 15090.047, freq_max_hz: 60966.825 };
+function mainPlotWith(boxes, extra = {}) {
+  const { window } = load();
+  const { updateBoxesFromGraph, applyBoxesToFigure } = window.dash_clientside.bboxInteractions;
+  const base = { data: [], layout: { meta: { x_min: 0, x_max: 20, y_min: 0.6, y_max: 24, y_to_hz: 1000 }, shapes: [], ...extra } };
+  const store = { item_id: 'clip-1', boxes };
+  const figure = applyBoxesToFigure(base, boxes);
+  const edit = relayout => {
+    const result = updateBoxesFromGraph(relayout, store, figure, null, 'clip-1', 'verify', PROFILE, null, null, { tag_options: OPTIONS });
+    return result[0].boxes ? { ...result[0].boxes[0].annotation_extent } : null;
+  };
+  return { figure, edit };
+}
+
+test('a box that reaches above the main plot is shown cut off, and keeps its top when it is moved there', () => {
+  const { figure, edit } = mainPlotWith([box(null, { annotation_extent: WIDE })]);
+  const shown = figure.layout.shapes.find(shape => shape.name === 'bbox-0');
+  assert.deepEqual([shown.y0, shown.y1], [15.090047, 24]);
+  // Plotly reports all four edges after a move: 0.862 s later, the same frequencies.
+  assert.deepEqual(edit({ 'shapes[1].x0': 4.862, 'shapes[1].x1': 8.862, 'shapes[1].y0': 15.090047, 'shapes[1].y1': 24 }),
+    { type: 'time_freq_box', time_start_sec: 4.862, time_end_sec: 8.862, freq_min_hz: 15090.047, freq_max_hz: 60966.825 });
+});
+
+test('a box moved up or down on the main plot keeps its height, also above the plot', () => {
+  const { edit } = mainPlotWith([box(null, { annotation_extent: WIDE })]);
+  // 2 kHz up: the cut-off top is reported at 26 kHz, the real top goes from 60.97 to 62.97 kHz.
+  assert.deepEqual(edit({ 'shapes[1].x0': 4, 'shapes[1].x1': 8, 'shapes[1].y0': 17.090047, 'shapes[1].y1': 26 }),
+    { type: 'time_freq_box', time_start_sec: 4, time_end_sec: 8, freq_min_hz: 17090.047, freq_max_hz: 62966.825 });
+});
+
+test('an edge dragged on the main plot goes where it is dropped and the other edges stay', () => {
+  const { edit } = mainPlotWith([box(null, { annotation_extent: WIDE })]);
+  // bbox_edge_resize.js reports only the dragged edge.
+  assert.deepEqual(edit({ 'shapes[1].y0': 12 }),
+    { type: 'time_freq_box', time_start_sec: 4, time_end_sec: 8, freq_min_hz: 12000, freq_max_hz: 60966.825 });
+  assert.deepEqual(edit({ 'shapes[1].x1': 9.5 }),
+    { type: 'time_freq_box', time_start_sec: 4, time_end_sec: 9.5, freq_min_hz: 15090.047, freq_max_hz: 60966.825 });
+});
+
+test('the cut-off side of a box cannot be resized on the main plot', () => {
+  // The top of the shape sits on the plot's top at 24 kHz, but the box ends at 60.97 kHz.
+  const { window } = load();
+  const { updateBoxesFromGraph, applyBoxesToFigure } = window.dash_clientside.bboxInteractions;
+  const base = { data: [], layout: { meta: { x_min: 0, x_max: 20, y_min: 0.6, y_max: 24, y_to_hz: 1000 }, shapes: [] } };
+  const store = { item_id: 'clip-1', boxes: [box(null, { annotation_extent: WIDE })] };
+  const figure = applyBoxesToFigure(base, store.boxes);
+  const args = [store, figure, null, 'clip-1', 'verify', PROFILE, null, null, { tag_options: OPTIONS }];
+  // A drag of that top edge alone changes nothing; the plot is drawn again from the boxes, and nothing is unsaved.
+  const [sameStore, redrawn, , unsaved] = updateBoxesFromGraph({ 'shapes[1].y1': 20 }, ...args);
+  assert.deepEqual({ ...sameStore.boxes[0].annotation_extent }, WIDE);
+  assert.equal(redrawn.layout.shapes.find(shape => shape.name === 'bbox-0').y1, 24);
+  assert.equal(unsaved, window.dash_clientside.no_update);
+  // A corner drag that also wobbles the cut-off top by a pixel still moves the left edge only.
+  const [next] = updateBoxesFromGraph({ 'shapes[1].x0': 3.5, 'shapes[1].y1': 23.926 }, ...args);
+  assert.deepEqual({ ...next.boxes[0].annotation_extent }, { ...WIDE, time_start_sec: 3.5 });
+  // The same below the plot: a box from 0.2 kHz keeps its bottom when its top is dragged.
+  const low = { type: 'time_freq_box', time_start_sec: 4, time_end_sec: 8, freq_min_hz: 200, freq_max_hz: 9000 };
+  const lowStore = { item_id: 'clip-1', boxes: [box(null, { annotation_extent: low })] };
+  const lowFigure = applyBoxesToFigure(base, lowStore.boxes);
+  const [lowNext] = updateBoxesFromGraph({ 'shapes[1].y0': 1.5, 'shapes[1].y1': 10 }, lowStore, lowFigure, null, 'clip-1', 'verify', PROFILE, null, null, { tag_options: OPTIONS });
+  assert.deepEqual({ ...lowNext.boxes[0].annotation_extent }, { ...low, freq_max_hz: 10000 });
+});
+
+test('edges that come back within a hundredth of a pixel count as not moved', () => {
+  // Plotly rounds positions to 0.01 px. On this plot a pixel is 0.074 kHz and 0.0216 s; the slack is 0.02 px.
+  const sandbox = {
+    window: { dash_clientside: { no_update: {}, set_props: () => {} }, requestAnimationFrame: () => 1, cancelAnimationFrame: () => {} },
+    document: {
+      getElementById: () => null,
+      activeElement: null,
+      querySelector: selector => (selector === '#modal-image-graph .js-plotly-plot'
+        ? { _fullLayout: { xaxis: { _m: 46.4 }, yaxis: { _m: -13.5 } } }
+        : null),
+    },
+  };
+  for (const file of ['modal_pages.js', 'bbox_clientside.js', 'bbox_list.js']) {
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../app/assets', file), 'utf8'), sandbox);
+  }
+  const { updateBoxesFromGraph, applyBoxesToFigure } = sandbox.window.dash_clientside.bboxInteractions;
+  const base = { data: [], layout: { meta: { x_min: 0, x_max: 20, y_min: 0.6, y_max: 24, y_to_hz: 1000 }, shapes: [] } };
+  const store = { item_id: 'clip-1', boxes: [box(null, { annotation_extent: WIDE })] };
+  const figure = applyBoxesToFigure(base, store.boxes);
+  const run = relayout => {
+    const result = updateBoxesFromGraph(relayout, store, figure, null, 'clip-1', 'verify', PROFILE, null, null, { tag_options: OPTIONS });
+    return { ...result[0].boxes[0].annotation_extent };
+  };
+  // A move to the right: the bottom edge comes back 0.0002 kHz off (0.003 px), the top exactly.
+  assert.deepEqual(run({ 'shapes[1].x0': 4.862, 'shapes[1].x1': 8.862, 'shapes[1].y0': 15.089872, 'shapes[1].y1': 24 }),
+    { type: 'time_freq_box', time_start_sec: 4.862, time_end_sec: 8.862, freq_min_hz: 15090.047, freq_max_hz: 60966.825 });
+  // A move up by 15 px (1.111 kHz): the two edges come back 0.0004 kHz apart and still count as one move.
+  const up = run({ 'shapes[1].x0': 4.0001, 'shapes[1].x1': 7.9999, 'shapes[1].y0': 16.200747, 'shapes[1].y1': 25.111111 });
+  assert.equal(up.time_start_sec, 4, 'time edges within the slack stay exactly where they were');
+  assert.equal(up.time_end_sec, 8);
+  assert.ok(Math.abs((up.freq_max_hz - up.freq_min_hz) - (WIDE.freq_max_hz - WIDE.freq_min_hz)) < 0.001, 'height kept');
+  assert.ok(Math.abs(up.freq_min_hz - 16200.9) < 0.5);
+  // Half a pixel is a real edit.
+  assert.equal(run({ 'shapes[1].y0': 15.090047 + 0.037 }).freq_min_hz, 15127.047);
+});
+
+test('on a log frequency axis a box moved as a whole keeps its ratio of top to bottom', () => {
+  const { edit } = mainPlotWith([box(null, { annotation_extent: WIDE })], { yaxis: { type: 'log' } });
+  // Up by a factor of 1.2 on screen: 15.09 -> 18.108 kHz, the cut-off top 24 -> 28.8 kHz.
+  const moved = edit({ 'shapes[1].x0': 4, 'shapes[1].x1': 8, 'shapes[1].y0': 15.090047 * 1.2, 'shapes[1].y1': 24 * 1.2 });
+  assert.ok(Math.abs(moved.freq_min_hz - 15090.047 * 1.2) < 0.01);
+  assert.ok(Math.abs(moved.freq_max_hz - 60966.825 * 1.2) < 0.01);
+});
+
+test('a box inside the main plot is recorded as before', () => {
+  const inside = { type: 'time_freq_box', time_start_sec: 4, time_end_sec: 8, freq_min_hz: 2000, freq_max_hz: 15000 };
+  const { edit } = mainPlotWith([box(null, { annotation_extent: inside })]);
+  assert.deepEqual(edit({ 'shapes[1].x0': 5, 'shapes[1].x1': 9, 'shapes[1].y0': 3, 'shapes[1].y1': 16 }),
+    { type: 'time_freq_box', time_start_sec: 5, time_end_sec: 9, freq_min_hz: 3000, freq_max_hz: 16000 });
+  // Stretched over the whole height of the plot it is a time range, as a box drawn that tall is.
+  assert.deepEqual(edit({ 'shapes[1].y0': 0.6, 'shapes[1].y1': 24 }), { type: 'time_range', time_start_sec: 4, time_end_sec: 8 });
+});
+
+test('an extent keeps the edges that were not moved, and takes the spectrogram\'s limits where it has none', () => {
+  const { window } = load();
+  const { editedExtent } = window.bboxGeometry;
+  const limits = { time: [0, 20], freq: [8000, 96000] };
+  const plainExtent = value => (value ? { ...value } : value);
+  assert.deepEqual(plainExtent(editedExtent(WIDE, { time_end_sec: 9.5 }, limits)), { ...WIDE, time_end_sec: 9.5 });
+  assert.deepEqual(plainExtent(editedExtent(WIDE, { freq_min_hz: 500.12345 }, limits)), { ...WIDE, freq_min_hz: 500.123 },
+    'below this spectrogram\'s band is fine');
+  assert.deepEqual(plainExtent(editedExtent(WIDE, { time_start_sec: -3, time_end_sec: 25 }, limits)), { ...WIDE, time_start_sec: 0, time_end_sec: 20 },
+    'not outside the clip');
+  // A time range has no frequencies: once its top is dragged it gets the band's bottom.
+  const timeRange = { type: 'time_range', time_start_sec: 1, time_end_sec: 2 };
+  assert.deepEqual(plainExtent(editedExtent(timeRange, { time_end_sec: 3 }, limits)), { type: 'time_range', time_start_sec: 1, time_end_sec: 3 });
+  assert.deepEqual(plainExtent(editedExtent(timeRange, { freq_max_hz: 50000 }, limits)),
+    { type: 'time_freq_box', time_start_sec: 1, time_end_sec: 2, freq_min_hz: 8000, freq_max_hz: 50000 });
+  const freqRange = { type: 'freq_range', freq_min_hz: 10000, freq_max_hz: 20000 };
+  assert.deepEqual(plainExtent(editedExtent(freqRange, { freq_max_hz: 30000 }, limits)), { type: 'freq_range', freq_min_hz: 10000, freq_max_hz: 30000 });
+  assert.deepEqual(plainExtent(editedExtent(freqRange, { time_start_sec: 5 }, limits)),
+    { type: 'time_freq_box', time_start_sec: 5, time_end_sec: 20, freq_min_hz: 10000, freq_max_hz: 20000 });
+  // Nothing moved, an edge past its opposite, or nothing to edit.
+  assert.equal(editedExtent(WIDE, {}, limits), null);
+  assert.equal(editedExtent(WIDE, { freq_max_hz: 15000 }, limits), null);
+  assert.equal(editedExtent({ type: 'clip' }, { time_end_sec: 3 }, limits), null);
+});
+
+test('a box moved or resized on another spectrogram changes only its extent and marks the clip unsaved', () => {
+  const { window, list } = loadWithToolbar({ drawLabel: FIN });
+  const store = { item_id: 'clip-1', boxes: [box('20Hz', { label: FIN }), box('40Hz', { label: FIN })] };
+  list.render(store, '40Hz', 'verify', 'clip-1', PROFILE, true, SPECIES_CONFIG);
+  const commands = [];
+  window.dash_clientside.set_props = (id, props) => commands.push([id, props]);
+  const extent = { type: 'time_freq_box', time_start_sec: 1, time_end_sec: 2.5, freq_min_hz: 15, freq_max_hz: 30 };
+  assert.equal(window.bboxPanel.updateBox(1, extent), true);
+  assert.equal(commands[0][0], 'modal-bbox-command-store');
+  const command = commands[0][1].data;
+  assert.equal(command.action, 'update_box');
+  // The same extent again, or a box that is not there, sends nothing.
+  assert.equal(window.bboxPanel.updateBox(1, { ...store.boxes[1].annotation_extent }), false);
+  assert.equal(window.bboxPanel.updateBox(7, extent), false);
+  assert.equal(commands.length, 1);
+
+  const figure = { data: [], layout: { meta: { x_min: 0, x_max: 10, y_min: 5, y_max: 100 }, shapes: [] } };
+  const [nextStore, nextFigure, unsaved] = list.applyCommand(command, store, figure, 'clip-1', 'verify', PROFILE);
+  assert.deepEqual({ ...nextStore.boxes[1].annotation_extent }, extent);
+  assert.equal(nextStore.boxes[1].tag, '40Hz', 'label and tag stay');
+  assert.deepEqual({ ...nextStore.boxes[0].annotation_extent }, { ...store.boxes[0].annotation_extent });
+  assert.equal(nextFigure.layout.shapes.find(shape => shape.name === 'bbox-1').x1, 2.5);
+  assert.deepEqual({ ...unsaved }, { dirty: true, item_id: 'clip-1' });
+  const none = [window.dash_clientside.no_update, window.dash_clientside.no_update, window.dash_clientside.no_update];
+  assert.deepEqual(Array.from(list.applyCommand(command, store, figure, 'clip-2', 'verify', PROFILE)), none, 'only for the clip on screen');
+  assert.deepEqual(Array.from(list.applyCommand(command, store, figure, 'clip-1', 'explore', PROFILE)), none, 'not in explore mode');
+  assert.deepEqual(Array.from(list.applyCommand(command, nextStore, figure, 'clip-1', 'verify', PROFILE)), none, 'nothing to change');
+});

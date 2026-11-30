@@ -617,3 +617,9 @@
 .js-plotly-plot.bbox-edge-nesw * {
     cursor: nesw-resize !important;
 }
+
+/* A press that moves a whole box: on the other spectrograms, and on a box cut off at the plot's edge. */
+.js-plotly-plot.bbox-edge-move,
+.js-plotly-plot.bbox-edge-move * {
+    cursor: move !important;
+}
