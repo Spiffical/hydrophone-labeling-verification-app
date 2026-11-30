@@ -203,6 +203,7 @@
       x_max: xMax,
       y_min: yMin,
       y_max: yMax,
+      y_log: yaxis.type === 'log',
     };
   }
 
@@ -302,6 +303,174 @@
       freq_min_hz: Math.max(0, roundTo(y0 * axisMeta.y_to_hz, 3)),
       freq_max_hz: Math.max(0, roundTo(y1 * axisMeta.y_to_hz, 3)),
     };
+  }
+
+  const EXTENT_EDGES = ['time_start_sec', 'time_end_sec', 'freq_min_hz', 'freq_max_hz'];
+
+  // A box's extent after some of its edges were moved. `edges` holds only the
+  // moved ones, in seconds and Hz. Every other edge keeps its value, also
+  // where it lies outside the band of the spectrogram the box was edited on:
+  // a box that reaches above this plot is not cut down to it. `limits` is
+  // that spectrogram, { time: [start, end], freq: [min, max] }: a box cannot
+  // leave the clip, and an extent with no frequencies of its own (a time
+  // range) gets the band's once a frequency edge is moved, as a frequency
+  // range gets the clip's times.
+  function editedExtent(stored, edges, limits) {
+    if (!stored || typeof stored !== 'object' || !edges || typeof edges !== 'object') {
+      return null;
+    }
+    const hasTime = stored.type === 'time_freq_box' || stored.type === 'time_range';
+    const hasFreq = stored.type === 'time_freq_box' || stored.type === 'freq_range';
+    if (!hasTime && !hasFreq) {
+      return null;
+    }
+    const moved = {};
+    EXTENT_EDGES.forEach(function (key) {
+      const value = safeNumber(edges[key], null);
+      if (value !== null) {
+        moved[key] = value;
+      }
+    });
+    if (!Object.keys(moved).length) {
+      return null;
+    }
+    const clip = limits && Array.isArray(limits.time) ? limits.time.map(Number) : [];
+    const band = limits && Array.isArray(limits.freq) ? limits.freq.map(Number) : [];
+    const timeMoved = 'time_start_sec' in moved || 'time_end_sec' in moved;
+    const freqMoved = 'freq_min_hz' in moved || 'freq_max_hz' in moved;
+    const pick = function (key, fallback) {
+      return key in moved ? moved[key] : safeNumber(stored[key], safeNumber(fallback, null));
+    };
+    const next = { type: (hasTime || timeMoved) && (hasFreq || freqMoved) ? 'time_freq_box' : stored.type };
+    if (hasTime || timeMoved) {
+      let start = pick('time_start_sec', clip[0]);
+      let end = pick('time_end_sec', clip[1]);
+      if (start === null || end === null) {
+        return null;
+      }
+      if (Number.isFinite(clip[0]) && Number.isFinite(clip[1])) {
+        start = clamp(start, clip[0], clip[1]);
+        end = clamp(end, clip[0], clip[1]);
+      }
+      start = Math.max(0, roundTo(start, 3));
+      end = Math.max(0, roundTo(end, 3));
+      if (!(end > start)) {
+        return null;
+      }
+      next.time_start_sec = start;
+      next.time_end_sec = end;
+    }
+    if (hasFreq || freqMoved) {
+      const low = pick('freq_min_hz', band[0]);
+      const high = pick('freq_max_hz', band[1]);
+      if (low === null || high === null) {
+        return null;
+      }
+      const freqMin = Math.max(0, roundTo(low, 3));
+      const freqMax = Math.max(0, roundTo(high, 3));
+      if (!(freqMax > freqMin)) {
+        return null;
+      }
+      next.freq_min_hz = freqMin;
+      next.freq_max_hz = freqMax;
+    }
+    return next;
+  }
+
+  // True when a box has a frequency edge beyond this plot's band, so the
+  // plot shows it cut off at its own edge (extentToShape).
+  function reachesOutsideBand(extent, axisMeta) {
+    if (!extent || (extent.type !== 'time_freq_box' && extent.type !== 'freq_range')) {
+      return false;
+    }
+    const yFactor = axisMeta.y_to_hz || 1;
+    const low = safeNumber(extent.freq_min_hz, null);
+    const high = safeNumber(extent.freq_max_hz, null);
+    if (low === null || high === null) {
+      return false;
+    }
+    const slack = 1e-9 * Math.max(1, Math.abs(axisMeta.y_max - axisMeta.y_min));
+    return Math.min(low, high) / yFactor < axisMeta.y_min - slack || Math.max(low, high) / yFactor > axisMeta.y_max + slack;
+  }
+
+  // The edges of a box that a move or resize on this plot changed, in seconds
+  // and Hz. `shown` is the box as the plot drew it (cut off at the plot's
+  // band) and `moved` is that shape after the drag. An edge the drag left
+  // where it was is not reported, so it keeps its own value. A box dragged
+  // as a whole keeps its height: both frequency edges shift by the same
+  // amount (the same factor on a log axis), wherever they are. A dragged edge
+  // goes where it was dropped, unless it is the plot's edge and not the
+  // box's: the cut-off side of a box cannot be resized here (`refused` says
+  // such a change was left out, so the plot is drawn again from the boxes).
+  function movedEdges(stored, shown, moved, axisMeta) {
+    const xFactor = axisMeta.x_to_seconds || 1;
+    const yFactor = axisMeta.y_to_hz || 1;
+    const edges = {};
+    // An edge that was not dragged comes back as it was drawn, to within
+    // Plotly's rounding of positions to 0.01 pixel (x_same and y_same, from
+    // the plot on screen: pixelSlack). A drag moves an edge a pixel or more.
+    const xSame = safeNumber(axisMeta.x_same, null) || Math.max(1e-12, Math.abs(axisMeta.x_max - axisMeta.x_min) * 1e-9);
+    const shownX = [Math.min(shown.x0, shown.x1), Math.max(shown.x0, shown.x1)];
+    const movedX = [Math.min(moved.x0, moved.x1), Math.max(moved.x0, moved.x1)];
+    if (Math.abs(movedX[0] - shownX[0]) > xSame) {
+      edges.time_start_sec = movedX[0] * xFactor;
+    }
+    if (Math.abs(movedX[1] - shownX[1]) > xSame) {
+      edges.time_end_sec = movedX[1] * xFactor;
+    }
+    // Frequency steps are compared on the axis as drawn: decades on a log axis.
+    const scale = axisMeta.y_log
+      ? function (value) { return Math.log10(Math.max(value, 1e-12)); }
+      : function (value) { return value; };
+    const ySame = safeNumber(axisMeta.y_same, null) || Math.max(1e-12, Math.abs(scale(axisMeta.y_max) - scale(axisMeta.y_min)) * 1e-9);
+    const shownY = [Math.min(shown.y0, shown.y1), Math.max(shown.y0, shown.y1)];
+    const movedY = [Math.min(moved.y0, moved.y1), Math.max(moved.y0, moved.y1)];
+    const stepLow = scale(movedY[0]) - scale(shownY[0]);
+    const stepHigh = scale(movedY[1]) - scale(shownY[1]);
+    const lowMoved = Math.abs(stepLow) > ySame;
+    const highMoved = Math.abs(stepHigh) > ySame;
+    const storedLow = safeNumber(stored.freq_min_hz, null);
+    const storedHigh = safeNumber(stored.freq_max_hz, null);
+    const together = lowMoved && highMoved && Math.abs(stepLow - stepHigh) <= 2 * ySame;
+    if (together && storedLow !== null && storedHigh !== null) {
+      const step = (stepLow + stepHigh) / 2;
+      const shift = axisMeta.y_log
+        ? function (value) { return value * Math.pow(10, step); }
+        : function (value) { return value + step * yFactor; };
+      edges.freq_min_hz = shift(storedLow);
+      edges.freq_max_hz = shift(storedHigh);
+    } else {
+      const slack = 1e-9 * Math.max(1, Math.abs(axisMeta.y_max - axisMeta.y_min));
+      const cutLow = storedLow !== null && storedLow / yFactor < axisMeta.y_min - slack;
+      const cutHigh = storedHigh !== null && storedHigh / yFactor > axisMeta.y_max + slack;
+      if (lowMoved && !cutLow) {
+        edges.freq_min_hz = movedY[0] * yFactor;
+      }
+      if (highMoved && !cutHigh) {
+        edges.freq_max_hz = movedY[1] * yFactor;
+      }
+      if ((lowMoved && cutLow) || (highMoved && cutHigh)) {
+        Object.defineProperty(edges, 'refused', { value: true, enumerable: false });
+      }
+    }
+    return edges;
+  }
+
+  // How far apart two positions on the main plot can be and still be the same
+  // place: 0.02 pixel, in axis units (decades on a log frequency axis). Plotly
+  // rounds positions to 0.01 pixel, so a shape it moved comes back with each
+  // edge up to that far from where a whole number of pixels would put it.
+  function pixelSlack() {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+      return null;
+    }
+    const gd = document.querySelector('#modal-image-graph .js-plotly-plot');
+    const full = gd && gd._fullLayout;
+    const perX = full && full.xaxis ? Math.abs(Number(full.xaxis._m)) : NaN;
+    const perY = full && full.yaxis ? Math.abs(Number(full.yaxis._m)) : NaN;
+    return perX > 0 && perY > 0 && Number.isFinite(perX) && Number.isFinite(perY)
+      ? { x_same: 0.02 / perX, y_same: 0.02 / perY }
+      : null;
   }
 
   function shapeSignature(shape) {
@@ -893,13 +1062,30 @@
         return;
       }
       // An existing box resized or moved, also while drawing boxes.
-      const shape = extentToShape(boxes[boxIndex].annotation_extent, axisMeta) || { type: 'rect' };
+      const stored = boxes[boxIndex].annotation_extent;
+      const shown = extentToShape(stored, axisMeta);
+      const shape = Object.assign({ type: 'rect' }, shown);
       ['x0', 'x1', 'y0', 'y1'].forEach(function (key) {
         if (updates[key] !== null && updates[key] !== undefined) {
           shape[key] = updates[key];
         }
       });
-      const extent = shapeToExtent(shape, axisMeta);
+      // A box that reaches beyond this plot's band (drawn on another
+      // spectrogram) is shown cut off at the plot's edge. Only the edges the
+      // drag changed are taken from the plot, so the rest of the box is not
+      // cut down to this band.
+      let extent;
+      if (shown && reachesOutsideBand(stored, axisMeta)) {
+        const edges = movedEdges(stored, shown, shape, axisMeta);
+        extent = editedExtent(stored, edges, {
+          time: [axisMeta.x_min * axisMeta.x_to_seconds, axisMeta.x_max * axisMeta.x_to_seconds],
+          freq: [axisMeta.y_min * axisMeta.y_to_hz, axisMeta.y_max * axisMeta.y_to_hz],
+        });
+        // The plot shows the drag; put the box back where nothing came of it.
+        forceResync = forceResync || Boolean(edges.refused);
+      } else {
+        extent = shapeToExtent(shape, axisMeta);
+      }
       if (extent && extent.type !== 'clip' && JSON.stringify(extent) !== JSON.stringify(boxes[boxIndex].annotation_extent)) {
         boxes[boxIndex] = Object.assign({}, boxes[boxIndex], { annotation_extent: extent });
         updated = true;
@@ -932,6 +1118,7 @@
   // show and draw boxes on their own frequency band.
   window.bboxGeometry = {
     shapeToExtent: shapeToExtent,
+    editedExtent: editedExtent,
     boxStyle: boxStyle,
   };
 
@@ -1023,7 +1210,7 @@
           relayoutData,
           boxes,
           activeBoxLabel,
-          axisMetaFromFigure(figure),
+          Object.assign(axisMetaFromFigure(figure), pixelSlack()),
           newBoxTag(activeTag, listConfig, parseActiveTarget(activeBoxLabel).label),
           figure && figure.layout && Array.isArray(figure.layout.shapes) ? figure.layout.shapes : null
         );

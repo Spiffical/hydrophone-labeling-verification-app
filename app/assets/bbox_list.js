@@ -1254,6 +1254,21 @@
       });
       return true;
     },
+    // A box moved or resized on another spectrogram (bbox_edge_resize.js):
+    // its new extent, in seconds and Hz. False when nothing was sent.
+    updateBox: function (index, extent) {
+      const box = Number.isInteger(index) ? view.boxes[index] : null;
+      if (!view.editable || !view.open || !view.itemId || !box || !extent || typeof extent !== 'object') {
+        return false;
+      }
+      if (JSON.stringify(extent) === JSON.stringify(box.annotation_extent)) {
+        return false;
+      }
+      setProps('modal-bbox-command-store', {
+        data: { action: 'update_box', item_id: view.itemId, index: index, extent: extent, nonce: Date.now() + Math.random() },
+      });
+      return true;
+    },
     highlightRow: function (index) {
       const panel = document.getElementById(PANEL_ID);
       if (!panel) {
@@ -1369,6 +1384,28 @@
           const boxes = (Array.isArray(current.boxes) ? current.boxes : []).concat([command.box]);
           return [
             Object.assign({}, current, { item_id: currentItemId, boxes: boxes }),
+            figure && typeof apply === 'function' ? apply(figure, boxes) : noUpdate,
+            { dirty: true, item_id: currentItemId },
+          ];
+        }
+        // A box moved or resized on another spectrogram in the modal
+        // (bbox_edge_resize.js). Only its extent changes.
+        if (command && command.action === 'update_box') {
+          const index = Number(command.index);
+          const current = bboxStore && typeof bboxStore === 'object' && bboxStore.item_id === currentItemId ? bboxStore : null;
+          if (
+            mode === 'explore' || !complete || !currentItemId || command.item_id !== currentItemId || !current ||
+            !Array.isArray(current.boxes) || !Number.isInteger(index) || index < 0 || index >= current.boxes.length ||
+            !command.extent || typeof command.extent !== 'object' || !current.boxes[index] ||
+            JSON.stringify(command.extent) === JSON.stringify(current.boxes[index].annotation_extent)
+          ) {
+            return unchanged;
+          }
+          const boxes = current.boxes.map(function (box, position) {
+            return position === index ? Object.assign({}, box, { annotation_extent: command.extent }) : box;
+          });
+          return [
+            Object.assign({}, current, { boxes: boxes }),
             figure && typeof apply === 'function' ? apply(figure, boxes) : noUpdate,
             { dirty: true, item_id: currentItemId },
           ];

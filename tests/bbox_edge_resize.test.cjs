@@ -93,3 +93,95 @@ test('only the dragged edges are reported, in axis units, as Plotly reports a re
   assert.deepEqual(plain(updateFor(4, reversed, edges(['right', 'top']), { left: 110, right: 125, top: 230, bottom: 260 }, geometry)),
     { 'shapes[4].x0': 2.5, 'shapes[4].y0': 35 });
 });
+
+// Another spectrogram in the modal: 10 px per second from x = 100, and 8-96 kHz over 220 px (400 Hz per px),
+// higher frequencies up, plot area 100-300 px across and 80-300 px down.
+const PANEL = {
+  area: { left: 100, right: 300, top: 80, bottom: 300 },
+  toClientX: v => 100 + v * 10, fromClientX: p => (p - 100) / 10,
+  toClientY: v => 300 - (v - 8000) / 400, fromClientY: p => 8000 + (300 - p) * 400,
+};
+
+test('on another spectrogram a box moved whole keeps its size, stays in the clip and stays reachable', () => {
+  const { moveRect } = load();
+  const box = { left: 140, right: 180, top: 100, bottom: 160 };
+  const limits = { left: 100, right: 300, top: 80, bottom: 300 };
+  assert.deepEqual(plain(moveRect(box, 30, -10, limits)), { left: 170, right: 210, top: 90, bottom: 150 });
+  assert.deepEqual(plain(moveRect(box, 500, 0, limits)), { left: 260, right: 300, top: 100, bottom: 160 }, 'not past the end of the clip');
+  assert.deepEqual(plain(moveRect(box, -500, 0, limits)), { left: 100, right: 140, top: 100, bottom: 160 });
+  // Up and down it may leave the band, but 8 px of it stay in the plot.
+  assert.deepEqual(plain(moveRect(box, 0, -500, limits)), { left: 140, right: 180, top: 28, bottom: 88 });
+  assert.deepEqual(plain(moveRect(box, 0, 500, limits)), { left: 140, right: 180, top: 292, bottom: 352 });
+  // A box that already reaches above the plot is not pushed back into it.
+  const tall = { left: 140, right: 180, top: -400, bottom: 160 };
+  assert.deepEqual(plain(moveRect(tall, 20, 0, limits)), { left: 160, right: 200, top: -400, bottom: 160 });
+});
+
+test('a press inside a box on another spectrogram takes the smallest box under it', () => {
+  const { boxAt, boxIndexOf } = load();
+  const big = { name: 'panel-box-0', rect: { left: 100, right: 250, top: 90, bottom: 250 } };
+  const small = { name: 'panel-box-3', rect: { left: 150, right: 180, top: 120, bottom: 160 } };
+  assert.equal(boxAt([big, small], 160, 130).name, 'panel-box-3');
+  assert.equal(boxAt([big, small], 110, 100).name, 'panel-box-0');
+  assert.equal(boxAt([big, small], 280, 100), null);
+  assert.equal(boxIndexOf('panel-box-3'), 3);
+  assert.equal(boxIndexOf('bbox-12'), 12);
+  assert.equal(boxIndexOf('ref-box-1'), null);
+});
+
+test('only the edges that moved on another spectrogram are reported, in seconds and Hz', () => {
+  const { extentEdges } = load();
+  const box = { left: 140, right: 180, top: 100, bottom: 160 };
+  // The right edge 15 px later.
+  assert.deepEqual(plain(extentEdges(box, { ...box, right: 195 }, PANEL, 1)), { time_end_sec: 9.5 });
+  // The bottom edge 10 px down: 4 kHz lower.
+  assert.deepEqual(plain(extentEdges(box, { ...box, bottom: 170 }, PANEL, 1)), { freq_min_hz: 60000 });
+  // Moved 20 px right only: no frequency is reported, so the box keeps its own.
+  assert.deepEqual(plain(extentEdges(box, { left: 160, right: 200, top: 100, bottom: 160 }, PANEL, 1)), { time_start_sec: 6, time_end_sec: 10 });
+  // Moved up 10 px as well: both frequency edges, 4 kHz higher.
+  assert.deepEqual(plain(extentEdges(box, { left: 160, right: 200, top: 90, bottom: 150 }, PANEL, 1)),
+    { time_start_sec: 6, time_end_sec: 10, freq_max_hz: 92000, freq_min_hz: 68000 });
+  // Plot units of minutes.
+  assert.deepEqual(plain(extentEdges(box, { ...box, left: 130 }, PANEL, 60)), { time_start_sec: 180 });
+  assert.deepEqual(plain(extentEdges(box, box, PANEL, 1)), {});
+});
+
+test('a box cut off at the top of a plot offers its other edges and moves whole from anywhere else', () => {
+  const { wholeBox, pickEdge, boxAt } = load();
+  // Drawn 60-88 kHz as it shows (top at the plot's top, 100 px down to 170 px), but it ends at 120 kHz.
+  const drawn = { left: 140, right: 200, top: 80, bottom: 150 };
+  const extent = { type: 'time_freq_box', time_start_sec: 4, time_end_sec: 10, freq_min_hz: 68000, freq_max_hz: 120000 };
+  const whole = wholeBox(drawn, extent, { low: 8000, high: 96000, toHz: 1 }, PANEL);
+  assert.deepEqual(plain(whole.cut), { top: true, bottom: false });
+  assert.deepEqual(plain(whole.rect), { left: 140, right: 200, top: 20, bottom: 150 }, 'the whole box: 120 kHz is 60 px above the plot');
+  assert.deepEqual(plain(whole.hit), { left: 140, right: 200, top: 80, bottom: 150 }, 'the part that shows');
+  const boxes = [{ name: 'bbox-0', ...whole }];
+  // Near the cut-off top: no edge to drag, so the press moves the box.
+  assert.equal(pickEdge(boxes, 170, 82, PANEL.area), null);
+  assert.equal(boxAt(boxes, 170, 82).name, 'bbox-0');
+  // The top-left corner takes the left edge only; the bottom edge is the box's own.
+  assert.deepEqual(plain(pickEdge(boxes, 142, 82, PANEL.area).edges), edges(['left']));
+  assert.deepEqual(plain(pickEdge(boxes, 170, 149, PANEL.area).edges), edges(['bottom']));
+  assert.deepEqual(plain(pickEdge(boxes, 170, 149, PANEL.area).rect), { left: 140, right: 200, top: 20, bottom: 150 }, 'resized as the whole box');
+  // A box inside the band is judged as before.
+  const inside = wholeBox(drawn, { ...extent, freq_max_hz: 96000 }, { low: 8000, high: 96000, toHz: 1 }, PANEL);
+  assert.deepEqual(plain(inside.cut), { top: false, bottom: false });
+  assert.equal(inside.hit, inside.rect);
+  // The main plot counts in kHz; 0 Hz on a log axis has no place and lies far below.
+  const logAxis = { ...PANEL, toClientY: v => (v > 0 ? 300 - Math.log10(v / 8) * 200 : NaN), fromClientY: p => 8 * 10 ** ((300 - p) / 200) };
+  const bottomless = wholeBox({ left: 140, right: 200, top: 200, bottom: 300 }, { type: 'time_freq_box', time_start_sec: 4, time_end_sec: 10, freq_min_hz: 0, freq_max_hz: 25000 },
+    { low: 8, high: 96, toHz: 1000 }, logAxis);
+  assert.deepEqual(plain(bottomless.cut), { top: false, bottom: true });
+  assert.ok(bottomless.rect.bottom > 10000);
+  assert.equal(bottomless.hit.bottom, 300);
+});
+
+test('a whole move on the main plot is reported as the drawn shape shifted, one axis at a time', () => {
+  const { moveUpdateFor } = load();
+  // The shape as drawn: cut off at 96 kHz (the plot's top).
+  const shape = { x0: 4, x1: 10, y0: 68000, y1: 96000 };
+  assert.deepEqual(plain(moveUpdateFor(1, shape, 20, 0, PANEL)), { 'shapes[1].x0': 6, 'shapes[1].x1': 12 });
+  assert.deepEqual(plain(moveUpdateFor(1, shape, 0, -10, PANEL)), { 'shapes[1].y0': 72000, 'shapes[1].y1': 100000 });
+  assert.deepEqual(Object.keys(moveUpdateFor(1, shape, 5, 5, PANEL)).length, 4);
+  assert.deepEqual(plain(moveUpdateFor(1, shape, 0, 0, PANEL)), {});
+});

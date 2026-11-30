@@ -7,6 +7,8 @@
 //
 // Each panel also shows the clip's boxes that reach into its frequency band,
 // and in draw mode a drag on a panel adds a box there (bbox_list.js addBox).
+// A box is moved and resized on a panel as on the main plot
+// (bbox_edge_resize.js), and keeps the part of it that lies outside the band.
 //
 // The detector score strip under the main plot (score_track_callbacks.py)
 // follows its time axis the same way.
@@ -393,9 +395,19 @@
     window.bboxDrawMode.subscribe(schedule);
   }
 
+  // Put the stored boxes on every panel again (after a box was dragged there:
+  // bbox_edge_resize.js draws the drag itself).
+  function redraw() {
+    document.querySelectorAll(PANELS).forEach(function (panel) {
+      panel._rangePanelShapes = null;
+    });
+    schedule();
+  }
+
   window.modalRangePanels = {
     sync: sync,
     schedule: schedule,
+    redraw: redraw,
     resetBands: resetBands,
     // For modal_scroll_zoom.js.
     bandOf: bandOf,
