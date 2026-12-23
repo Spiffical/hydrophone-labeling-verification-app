@@ -413,3 +413,16 @@ def resolve_active_spectrogram_range(item, cfg, state):
         (candidate for candidate in visible if candidate.get("selection_id") == active_id),
         visible[0] if visible else None,
     )
+
+
+def resolve_clip_display(item, cfg, state, y_axis_min_hz=None, y_axis_max_hz=None):
+    """The config and frequency window a clip's main spectrogram is drawn with
+    in the modal. A preset can be set per clip, so this is worked out per clip."""
+    active_range = resolve_active_spectrogram_range(item, cfg, state)
+    if not active_range:
+        return cfg, y_axis_min_hz, y_axis_max_hz
+    return (
+        config_for_spectrogram_range(cfg, active_range),
+        active_range["freq_min_hz"],
+        active_range["freq_max_hz"],
+    )

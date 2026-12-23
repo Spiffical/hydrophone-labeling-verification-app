@@ -32,11 +32,13 @@ from app.callbacks.ui.theme_callbacks import register_theme_callbacks
 from app.callbacks.verify.class_filter_callbacks import register_verify_filter_callbacks
 from app.callbacks.verify.decision_callbacks import register_verify_action_callbacks
 from app.callbacks.verify.threshold_callbacks import register_verify_threshold_callbacks
+from app.utils.image_processing import set_render_cache_options
 
 
 def register_all_callback_sections(app, *, config, deps):
     d = deps
     d["set_cache_sizes"]((config or {}).get("cache", {}).get("max_size", DEFAULT_CACHE_MAX_SIZE))
+    set_render_cache_options((config or {}).get("cache"))
     d["set_auto_contrast"](((config or {}).get("display") or {}).get("auto_contrast"))
     d["set_display_processing"]((config or {}).get("display"))
     register_review_preferences_callbacks(app)
@@ -91,16 +93,13 @@ def register_all_callback_sections(app, *, config, deps):
     register_render_callbacks(
         app,
         _build_grid=d["build_grid"],
+        _prepare_page=d["prepare_page"],
         _create_folder_display=d["create_folder_display"],
         _filter_predictions=d["filter_predictions"],
         _predicted_labels_match_filter=d["predicted_labels_match_filter"],
         _extract_verify_leaf_classes=d["extract_verify_leaf_classes"],
         _build_verify_filter_paths=d["build_verify_filter_paths"],
         _normalize_verify_class_filter=d["normalize_verify_class_filter"],
-        _schedule_specgen_prefetch_for_current_page_images=d["schedule_specgen_prefetch_for_current_page_images"],
-        _schedule_specgen_prefetch_for_future_pages=d["schedule_specgen_prefetch_for_future_pages"],
-        _schedule_modal_prefetch_for_current_page_spectrograms=d["schedule_modal_prefetch_for_current_page_spectrograms"],
-        _schedule_modal_prefetch_for_future_pages=d["schedule_modal_prefetch_for_future_pages"],
     )
 
     register_verify_filter_callbacks(

@@ -135,38 +135,98 @@
     meta.local_display_update_sequence = renderState.sequence;
   }
 
-  function loadMatrix(url) {
+  // Values sent with their first bytes together, then the second ones and so on
+  // (smaller once compressed), put back in order.
+  function unshuffle(buffer) {
+    const bytes = new Uint8Array(buffer);
+    const count = bytes.length / 4;
+    const ordered = new Uint8Array(bytes.length);
+    for (let plane = 0; plane < 4; plane += 1) {
+      const offset = plane * count;
+      for (let index = 0, target = plane; index < count; index += 1, target += 4) {
+        ordered[target] = bytes[offset + index];
+      }
+    }
+    return ordered.buffer;
+  }
+
+  let holdCount = 0;
+
+  // ``background``: fetched in case it is needed, and dropped when another clip opens.
+  function loadMatrix(url, background) {
     if (!url) {
       return Promise.reject(new Error('No modal spectrogram data URL is available.'));
     }
-    if (matrixCache.has(url)) {
-      return matrixCache.get(url);
+    const known = matrixCache.get(url);
+    if (known) {
+      if (!background) known.wanted = true;
+      return known.promise;
     }
-    const promise = fetch(url, { credentials: 'same-origin', cache: 'force-cache' })
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const entry = { wanted: !background, loaded: false, controller };
+    const preloader = window.hydrophonePreload;
+    let holdName = null;
+    if (!background && preloader) {
+      holdCount += 1;
+      holdName = `spectrogram-data-${holdCount}`;
+      preloader.hold(holdName);
+    }
+    const separator = url.indexOf('?') === -1 ? '?' : '&';
+    entry.promise = fetch(`${url}${separator}enc=shuffle`, {
+      credentials: 'same-origin',
+      cache: 'force-cache',
+      priority: background ? 'low' : 'auto',
+      signal: controller ? controller.signal : undefined,
+    })
       .then((response) => {
         if (!response.ok) {
           throw new Error(`Modal data request failed with HTTP ${response.status}.`);
         }
         const rows = Number(response.headers.get('X-Spectrogram-Rows'));
         const columns = Number(response.headers.get('X-Spectrogram-Columns'));
+        const shuffled = response.headers.get('X-Spectrogram-Dtype') === 'float32-le-shuffled';
         return response.arrayBuffer().then((buffer) => {
           if (!rows || !columns || buffer.byteLength !== rows * columns * 4) {
             throw new Error('Modal spectrogram data response has an invalid shape.');
           }
-          return { rows, columns, values: new Float32Array(buffer) };
+          entry.loaded = true;
+          return { rows, columns, values: new Float32Array(shuffled ? unshuffle(buffer) : buffer) };
         });
       })
       .catch((error) => {
-        matrixCache.delete(url);
+        if (matrixCache.get(url) === entry) matrixCache.delete(url);
         throw error;
+      })
+      .finally(() => {
+        if (holdName) preloader.release(holdName);
       });
-    matrixCache.set(url, promise);
+    matrixCache.set(url, entry);
     while (matrixCache.size > 24) {
       const oldestKey = matrixCache.keys().next().value;
       if (oldestKey !== url) matrixCache.delete(oldestKey);
       else break;
     }
-    return promise;
+    return entry.promise;
+  }
+
+  function cancelContrastPreload() {
+    matrixCache.forEach((entry, url) => {
+      if (!entry.wanted && !entry.loaded && entry.controller) {
+        matrixCache.delete(url);
+        entry.controller.abort();
+      }
+    });
+  }
+
+  // The levels behind the clip on screen, so the contrast control answers at once.
+  function preloadContrast(meta, current) {
+    const tiles = Array.isArray(meta && meta.raster_tiles) ? meta.raster_tiles : [];
+    if (!meta || !meta.modal_data_url || !tiles.length || tiles.length > 6) {
+      return Promise.resolve();
+    }
+    return tiles.reduce((previous, tile) => previous.then(() => (
+      !current || current() ? loadMatrix(tileDataUrl(meta.modal_data_url, tile), true) : null
+    )), Promise.resolve());
   }
 
   function renderMatrix(matrix, palette, paletteMode, zmin, zmax) {
@@ -398,6 +458,40 @@
     drainRasterPreviewQueue();
   }
 
+  // Whether the plot shows this clip recoloured by the contrast slider, with
+  // the figure itself still as it was.
+  function previewShown(figure) {
+    const graph = document.querySelector('#modal-image-graph .js-plotly-plot');
+    const layout = graph && graph.layout;
+    if (!layout || !layout.meta || layout.meta.modal_item_id !== figure.layout.meta.modal_item_id) {
+      return false;
+    }
+    const sources = (images) => ownImageIndices(images).map((index) => images[index].source).join('\n');
+    return sources(layout.images) !== sources(figure.layout.images);
+  }
+
+  // Opening a clip sets the slider to the clip's own levels, rounded to 0.01 dB.
+  // That is not a drag: the picture on screen has them already, so there is
+  // nothing to fetch or draw.
+  function alreadyShown(meta, contrast) {
+    if (rasterPreviewState.active || rasterPreviewState.pending) return false;
+    const graph = document.querySelector('#modal-image-graph .js-plotly-plot');
+    const onScreen = graph && graph.layout && graph.layout.meta;
+    const current = onScreen && onScreen.modal_item_id === meta.modal_item_id ? onScreen : meta;
+    const shownMin = numeric(current.display_color_min);
+    const shownMax = numeric(current.display_color_max);
+    return shownMin !== null && shownMax !== null
+      && Math.abs(shownMin - contrast[0]) <= 0.0051
+      && Math.abs(shownMax - contrast[1]) <= 0.0051;
+  }
+
+  function sameWindow(axis, other) {
+    const from = axis && axis.range;
+    const to = other && other.range;
+    return Array.isArray(from) && Array.isArray(to) && from.length === to.length
+      && from.every((value, index) => Math.abs(Number(value) - Number(to[index])) <= 1e-9);
+  }
+
   function updateTraceContrast(figure, zmin, zmax) {
     if (!figure.data.length) return;
     figure.data[0].zmin = zmin;
@@ -517,6 +611,11 @@
     const isContrastCommit = (
       trigger === 'modal-colorbar-min-input' || trigger === 'modal-colorbar-max-input'
     );
+    if (isRaster && !contrastChanged && !previewShown(figure)) {
+      // Opening a clip fills in its contrast fields, which is no change: the
+      // server's picture already has these colours.
+      return sameWindow(figure.layout.yaxis, updated.layout.yaxis) ? noUpdate() : updated;
+    }
     if (!contrastChanged && !(isRaster && isContrastCommit)) return updated;
 
     if (!isRaster) {
@@ -546,6 +645,7 @@
       updateTraceContrast(updated, contrast[0], contrast[1]);
       return updated;
     }
+    if (alreadyShown(meta, contrast)) return noUpdate();
     queueRasterPreview(meta, contrast[0], contrast[1]);
     return noUpdate();
   }
@@ -599,7 +699,9 @@
   }
 
   window.hydrophoneModalDisplay = {
-    preload: loadMatrix,
+    loadMatrix,
+    preloadContrast,
+    cancelContrastPreload,
     renderViewport,
     cancelPending: function () {
       cancelRasterPreviews();

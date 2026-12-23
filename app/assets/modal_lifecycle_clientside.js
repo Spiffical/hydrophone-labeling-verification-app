@@ -1,81 +1,25 @@
 (function () {
-  const modalImagePrefetchCache = new Map();
   const modalImageReadyCache = new Map();
   const modalRenderState = {
     generation: 0,
   };
-  // The next clips' audio (figure meta prefetch_audio_urls), fetched one at a time
-  // at low priority once the open clip's audio is in, so the browser cache holds
-  // it when the reviewer moves on; on a slow link each clip otherwise starts its
-  // download only when it opens.
-  const AUDIO_PREFETCH_WAIT_MS = 8000;
-  const audioPrefetched = new Set();
-  const audioPrefetch = { queue: [], busy: false, timer: null };
+  // The clip whose spectrogram is on screen, and who is waiting for one
+  // (modal_preload.js leaves the link to it until then).
+  const shown = { itemId: null, waiting: [] };
 
-  function audioFullyLoaded(audio) {
-    if (audio.readyState >= 4) {
-      return true;
-    }
-    try {
-      const buffered = audio.buffered;
-      return Boolean(audio.duration) && buffered.length > 0
-        && buffered.end(buffered.length - 1) >= audio.duration - 0.25;
-    } catch (_error) {
-      return false;
-    }
+  function markShown(itemId) {
+    shown.itemId = itemId;
+    const waiting = shown.waiting;
+    shown.waiting = [];
+    waiting.forEach(function (resolve) { resolve(); });
   }
 
-  function pumpAudioPrefetch() {
-    if (audioPrefetch.busy || !audioPrefetch.queue.length || typeof window.fetch !== 'function') {
-      return;
-    }
-    const url = audioPrefetch.queue.shift();
-    if (audioPrefetched.has(url)) {
-      pumpAudioPrefetch();
-      return;
-    }
-    audioPrefetch.busy = true;
-    audioPrefetched.add(url);
-    window.fetch(url, { credentials: 'same-origin', priority: 'low' })
-      .then(function (response) {
-        return response.ok ? response.arrayBuffer() : Promise.reject(new Error(String(response.status)));
-      })
-      .catch(function () {
-        audioPrefetched.delete(url);
-      })
-      .finally(function () {
-        audioPrefetch.busy = false;
-        while (audioPrefetched.size > 32) {
-          audioPrefetched.delete(audioPrefetched.values().next().value);
-        }
-        pumpAudioPrefetch();
-      });
-  }
-
-  function prefetchAudio(urls) {
-    audioPrefetch.queue = urls.filter(function (url) {
-      return typeof url === 'string' && url && !audioPrefetched.has(url);
+  function whenShown(itemId) {
+    if (shown.itemId === String(itemId || '')) return Promise.resolve();
+    return new Promise(function (resolve) {
+      shown.waiting.push(resolve);
+      window.setTimeout(resolve, 20000);
     });
-    if (audioPrefetch.timer) {
-      window.clearTimeout(audioPrefetch.timer);
-      audioPrefetch.timer = null;
-    }
-    if (!audioPrefetch.queue.length) {
-      return;
-    }
-    const started = Date.now();
-    (function waitForOpenClip() {
-      // The player sets src from data-audio-src when it starts; until then it has not loaded.
-      const audio = document.getElementById('modal-player-audio');
-      const waiting = audio && (audio.getAttribute('data-audio-src') || audio.getAttribute('src'))
-        && !(audio.getAttribute('src') && audioFullyLoaded(audio));
-      if (waiting && Date.now() - started < AUDIO_PREFETCH_WAIT_MS) {
-        audioPrefetch.timer = window.setTimeout(waitForOpenClip, 250);
-        return;
-      }
-      audioPrefetch.timer = null;
-      pumpAudioPrefetch();
-    }());
   }
 
   function noUpdate() {
@@ -128,6 +72,7 @@
   }
 
   function beginRender() {
+    shown.itemId = null;
     modalRenderState.generation += 1;
     return modalRenderState.generation;
   }
@@ -630,15 +575,58 @@
     });
   }
 
+  const PLOT_SIZE_KEY = 'hydrophone-modal-plot-size';
+  let lastMeasured = '';
+
+  function windowKey() {
+    return `${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio || 1}`;
+  }
+
+  // The size the plot will have once the modal is open: the one it had last time
+  // in a window this size, else worked out from the layout. The first clip is
+  // drawn for this size, so a poor guess shows it too coarse and is fetched twice.
+  function expectedPlotSize() {
+    try {
+      const known = JSON.parse(window.localStorage.getItem(PLOT_SIZE_KEY) || 'null');
+      if (known && known.window === windowKey() && known.width >= 280 && known.height >= 240) {
+        return { width: known.width, height: known.height };
+      }
+    } catch (_error) { /* no storage: work it out */ }
+    if (window.innerWidth < 1200) {
+      return { width: Math.max(320, Math.min(1140, window.innerWidth - 64)), height: 500 };
+    }
+    // Beside the side panel, under the toolbar and above the player.
+    return {
+      width: Math.min(1181, (0.72 * window.innerWidth) - 83),
+      height: Math.max(450, window.innerHeight - 268),
+    };
+  }
+
+  function rememberPlotSize(width, height) {
+    const measured = JSON.stringify({ window: windowKey(), width, height });
+    // Twice the same: not halfway through opening.
+    if (measured === lastMeasured) {
+      try {
+        if (window.localStorage.getItem(PLOT_SIZE_KEY) !== measured) {
+          window.localStorage.setItem(PLOT_SIZE_KEY, measured);
+        }
+      } catch (_error) { /* no storage */ }
+    }
+    lastMeasured = measured;
+  }
+
   function measureViewport(_ticks, current) {
     const container = document.getElementById('modal-image-graph');
     const rect = container ? container.getBoundingClientRect() : null;
-    const fallbackWidth = Math.max(320, Math.min(1140, window.innerWidth - 64));
-    const cssWidth = rect && rect.width >= 280 ? rect.width : fallbackWidth;
-    const cssHeight = rect && rect.height >= 240 ? rect.height : 500;
+    const measured = Boolean(rect) && rect.width >= 280 && rect.height >= 240;
+    if (measured) rememberPlotSize(rect.width, rect.height);
+    const expected = measured ? rect : expectedPlotSize();
+    const cssWidth = expected.width;
+    const cssHeight = expected.height;
     const pixelRatio = Math.max(1, Math.min(2, Number(window.devicePixelRatio) || 1));
     const pixelWidth = Math.min(2560, Math.ceil((cssWidth * pixelRatio) / 64) * 64);
     const pixelHeight = Math.min(1200, Math.ceil((cssHeight * pixelRatio) / 64) * 64);
+    window.hydrophoneModalLifecycle.viewport = { pixel_width: pixelWidth, pixel_height: pixelHeight };
     if (
       current
       && current.pixel_width === pixelWidth
@@ -750,11 +738,13 @@
             }
             installAxisResetGuard();
             installZoomRasterRefinement();
+            markShown(itemId);
             return [false, true];
           })
           .catch((error) => {
             if (generation !== modalRenderState.generation) return noUpdates(2);
             console.warn('[modal-lifecycle] spectrogram readiness check failed', error);
+            markShown(itemId);
             return [false, true];
           });
       },
@@ -769,39 +759,19 @@
         if (window.hydrophoneModalDisplay) {
           window.hydrophoneModalDisplay.cancelPending();
         }
-        const urls = meta && Array.isArray(meta.prefetch_image_urls)
-          ? meta.prefetch_image_urls
-          : [];
-        const preloadImages = function () {
-          urls.forEach(function (url) {
-            if (typeof url !== 'string' || !url || modalImagePrefetchCache.has(url)) {
-              return;
-            }
-            const image = new Image();
-            image.decoding = 'async';
-            image.src = url;
-            modalImagePrefetchCache.set(url, image);
-          });
-          while (modalImagePrefetchCache.size > 24) {
-            const oldestUrl = modalImagePrefetchCache.keys().next().value;
-            modalImagePrefetchCache.delete(oldestUrl);
-          }
-        };
-        const dataPreload = meta && meta.modal_data_url && window.hydrophoneModalDisplay
-          ? window.hydrophoneModalDisplay.preload(meta.modal_data_url)
-          : null;
-        if (dataPreload && typeof dataPreload.finally === 'function') {
-          dataPreload.catch(function () {}).finally(preloadImages);
-        } else {
-          preloadImages();
+        const clips = meta && Array.isArray(meta.preload_clips) ? meta.preload_clips : [];
+        if (window.hydrophonePreload) {
+          window.hydrophonePreload.setClip(meta);
         }
-        prefetchAudio(meta && Array.isArray(meta.prefetch_audio_urls) ? meta.prefetch_audio_urls : []);
-        return { count: urls.length, ts: Date.now() };
+        return { count: clips.length, ts: Date.now() };
       },
     }),
   });
   window.hydrophoneModalLifecycle = Object.assign({}, window.hydrophoneModalLifecycle, {
     beginRender,
+    whenShown,
+    // The size the modal's spectrogram is drawn at (measureViewport).
+    viewport: null,
     // For tests: the source columns and placement of a zoomed raster, and the
     // crop drawn over the clip's image.
     visibleRasterCrop,

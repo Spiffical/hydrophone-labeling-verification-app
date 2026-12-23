@@ -1,6 +1,9 @@
 import base64
 from datetime import datetime
+from functools import lru_cache
+import hashlib
 from io import BytesIO
+import json
 import logging
 import math
 import os
@@ -14,23 +17,30 @@ matplotlib.use("Agg")
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 import matplotlib.colors as mcolors
 from matplotlib.figure import Figure
-from matplotlib.image import imsave
 import numpy as np
 import plotly.graph_objects as go
+import scipy
 import scipy.io as sio
 import scipy.signal as scipy_signal
 import soundfile as sf
 from cachetools import LRUCache
 from concurrent.futures import ThreadPoolExecutor
+import PIL
 from PIL import Image
 try:
     import torch
 except Exception:  # pragma: no cover - defensive fallback for broken installs
     torch = None
 
+from app.utils.background_render import (
+    PRIORITY_THIS_PAGE,
+    background_renderer,
+)
 from app.utils.colmap_hyd import colmap_hyd_py
+from app.utils.png_encoding import encode_colormapped_png, shrink_png
+from app.utils.render_disk_cache import RenderDiskCache, render_key_digest
 from app.services.modal_boxes import MODAL_PAGE_TOLERANCE, modal_page_windows
-from app.defaults import DEFAULT_CACHE_MAX_SIZE, DEFAULT_MODAL_PAGE_SECONDS
+from app.defaults import DEFAULT_CACHE_MAX_SIZE, DEFAULT_CACHE_MEMORY_MB, DEFAULT_MODAL_PAGE_SECONDS
 from app.services.spectrogram_presets import (
     get_item_spectrogram_recommendation,
     get_spectrogram_presets,
@@ -38,9 +48,62 @@ from app.services.spectrogram_presets import (
 
 logger = logging.getLogger(__name__)
 
-spectrogram_cache = LRUCache(maxsize=DEFAULT_CACHE_MAX_SIZE)
-audio_spectrogram_cache = LRUCache(maxsize=DEFAULT_CACHE_MAX_SIZE)
-image_cache = LRUCache(maxsize=DEFAULT_CACHE_MAX_SIZE * 2)
+_MB = 1024 * 1024
+# Entries a cache keeps however large they are: the clip on screen and the ones
+# either side of it.
+_CACHE_MIN_ENTRIES = 4
+
+
+def _cached_size(value: Any) -> int:
+    if isinstance(value, (bytes, str)):
+        return len(value)
+    if isinstance(value, dict):
+        return sum(
+            entry.nbytes
+            for name, entry in value.items()
+            if isinstance(entry, np.ndarray) and not (name == "psd" and value.get("_header_only"))
+        )
+    return 0
+
+
+class _BoundedCache(LRUCache):
+    """An LRU cache limited by its number of entries and by the memory they
+    hold: a minute-long clip generated from audio can take 200 MB, a short one 2."""
+
+    def __init__(self, maxsize: int, max_bytes: int):
+        super().__init__(maxsize)
+        self.max_bytes = int(max_bytes)
+        self.bytes = 0
+        self._sizes: Dict[Any, int] = {}
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.bytes += (size := _cached_size(value)) - self._sizes.get(key, 0)
+        self._sizes[key] = size
+        self.shrink_to_fit()
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self.bytes -= self._sizes.pop(key, 0)
+
+    def clear(self):
+        super().clear()
+        self._sizes.clear()
+        self.bytes = 0
+
+    def shrink_to_fit(self):
+        while self.bytes > self.max_bytes and len(self) > _CACHE_MIN_ENTRIES:
+            self.popitem()
+
+
+spectrogram_cache = _BoundedCache(DEFAULT_CACHE_MAX_SIZE, DEFAULT_CACHE_MEMORY_MB * _MB * 3 // 4)
+audio_spectrogram_cache = _BoundedCache(DEFAULT_CACHE_MAX_SIZE, DEFAULT_CACHE_MEMORY_MB * _MB * 3 // 4)
+# PNG bytes.
+image_cache = _BoundedCache(DEFAULT_CACHE_MAX_SIZE * 2, DEFAULT_CACHE_MEMORY_MB * _MB // 4)
+# Spectrograms without their levels (axes, size, contrast): all that is needed
+# to lay out a clip whose picture is already drawn.
+spectrogram_header_cache = _BoundedCache(2048, 64 * _MB)
+_render_disk_cache = RenderDiskCache(None, 0)
 
 SPECTROGRAM_SOURCE_EXISTING = "existing"
 SPECTROGRAM_SOURCE_AUDIO_GENERATED = "audio_generated"
@@ -68,17 +131,19 @@ DEFAULT_SPECTROGRAM_RENDER_SETTINGS: Dict[str, Any] = {
 }
 _TORCH_MISSING_WARNED = False
 _AUDIO_FALLBACK_WARNED = set()
-_PREFETCH_MAX_WORKERS = max(1, min(4, (os.cpu_count() or 2) // 2))
-_PREFETCH_EXECUTOR = ThreadPoolExecutor(max_workers=_PREFETCH_MAX_WORKERS, thread_name_prefix="specgen-prefetch")
-_PREFETCH_PENDING_KEYS = set()
-_PREFETCH_LOCK = threading.Lock()
+# Frequency rows' levels are found several rows at a time on large spectrograms.
+_ROW_WORKERS = max(1, min(4, os.cpu_count() or 1))
+_ROW_EXECUTOR = ThreadPoolExecutor(max_workers=_ROW_WORKERS, thread_name_prefix="spectrogram-rows")
+_PARALLEL_ROWS_MIN_CELLS = 2_000_000
 _AUDIO_SPECTROGRAM_CACHE_LOCK = threading.Lock()
 _SPECTROGRAM_CACHE_LOCK = threading.Lock()
 _IMAGE_CACHE_LOCK = threading.Lock()
+_HEADER_CACHE_LOCK = threading.Lock()
 _MATPLOTLIB_RENDER_LOCK = threading.Lock()
 _AUDIO_SPECTROGRAM_INFLIGHT = {}
 _SPECTROGRAM_INFLIGHT = {}
 _IMAGE_INFLIGHT = {}
+_HEADER_INFLIGHT = {}
 
 
 def _bounded_modal_pixel_dimension(value: Any) -> Optional[int]:
@@ -120,14 +185,53 @@ def fit_modal_matrix_to_pixel_bounds(
     return np.asarray(resized, dtype=source.dtype)
 
 
+def _exact_median(values: np.ndarray) -> float:
+    """``np.median`` of a large 1-D float array, several times faster.
+
+    A sample shows roughly where the middle is; counting the values below that
+    neighbourhood and sorting only the ones inside it gives the exact middle
+    value(s), and np.median itself takes the last step."""
+    count = values.size
+    if count < _PARALLEL_ROWS_MIN_CELLS:
+        return float(np.median(values))
+    sample = np.sort(values[:: count // 20_000])
+    middle = sample.size // 2
+    margin = max(200, sample.size // 40)
+    lower, upper = sample[max(0, middle - margin)], sample[min(sample.size - 1, middle + margin)]
+    first = (count - 1) // 2 - int(np.count_nonzero(values < lower))
+    last = first + (count // 2 - (count - 1) // 2)
+    near = values[(values >= lower) & (values <= upper)]
+    if first < 0 or last >= near.size:
+        return float(np.median(values))
+    near.partition((first, last))
+    return float(np.median(near[first:last + 1]))
+
+
+def _row_percentiles(matrix: np.ndarray, percentile: float) -> np.ndarray:
+    """``np.percentile(matrix, percentile, axis=1)``; rows are independent, so
+    a large spectrogram's are shared out between threads."""
+    rows = matrix.shape[0]
+    if matrix.size < _PARALLEL_ROWS_MIN_CELLS or _ROW_WORKERS == 1 or rows < _ROW_WORKERS:
+        return np.percentile(matrix, percentile, axis=1)
+    edges = np.linspace(0, rows, _ROW_WORKERS + 1).astype(int)
+    return np.concatenate(list(_ROW_EXECUTOR.map(
+        lambda index: np.percentile(matrix[edges[index]:edges[index + 1]], percentile, axis=1),
+        range(_ROW_WORKERS),
+    )))
+
+
 def _heard_levels(matrix: np.ndarray, axis: Optional[int], percentile: float = 50.0) -> np.ndarray:
     """A percentile (the median by default) of the cells above digital silence,
     per row (axis=1) or over the whole matrix (axis=None); 0 where every cell
     is silent."""
-    heard = matrix > _SILENT_DB
-    if heard.all():
-        levels = np.percentile(matrix, percentile, axis=axis)
+    if matrix.size and matrix.min() > _SILENT_DB:
+        levels = (
+            _row_percentiles(matrix, percentile)
+            if axis == 1 and matrix.ndim == 2
+            else np.percentile(matrix, percentile, axis=axis)
+        )
     else:
+        heard = matrix > _SILENT_DB
         masked = np.where(heard, matrix, np.nan)
         with np.errstate(all="ignore"), warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)  # all-silent rows
@@ -177,10 +281,12 @@ def _get_or_compute_cached(
                 event = threading.Event()
                 inflight[key] = event
                 break
-        event.wait()
+        with background_renderer.foreground():
+            event.wait()
 
     try:
-        result = compute()
+        with background_renderer.foreground():
+            result = compute()
     except BaseException:
         with lock:
             if inflight.get(key) is event:
@@ -213,6 +319,57 @@ def _resize_cache(cache: LRUCache, maxsize: int) -> None:
         cache.maxsize = maxsize
     except AttributeError:
         pass
+
+
+def set_render_cache_options(settings: Optional[Dict[str, Any]]) -> None:
+    """Apply config ``cache.max_memory_mb``, ``render_cache_mb`` and
+    ``render_cache_dir``. Without a folder and size nothing is kept on disk."""
+    global _render_disk_cache
+    settings = settings if isinstance(settings, dict) else {}
+    memory = int(_coerce_float(
+        settings.get("max_memory_mb"), DEFAULT_CACHE_MEMORY_MB, minimum=64, maximum=1024 * 1024
+    )) * _MB
+    for cache, lock, max_bytes in (
+        (spectrogram_cache, _SPECTROGRAM_CACHE_LOCK, memory * 3 // 4),
+        (audio_spectrogram_cache, _AUDIO_SPECTROGRAM_CACHE_LOCK, memory * 3 // 4),
+        (image_cache, _IMAGE_CACHE_LOCK, memory // 4),
+    ):
+        with lock:
+            cache.max_bytes = max_bytes
+            cache.shrink_to_fit()
+    _render_disk_cache = RenderDiskCache(
+        settings.get("render_cache_dir"),
+        int(_coerce_float(settings.get("render_cache_mb"), 0, minimum=0)) * _MB,
+    )
+
+
+@lru_cache(maxsize=1)
+def _renderer_version() -> str:
+    """Changes with the code and libraries that draw spectrograms, so pictures
+    kept on disk or in browsers from an earlier version are never shown."""
+    digest = hashlib.sha256()
+    folder = os.path.dirname(os.path.abspath(__file__))
+    for name in ("image_processing.py", "png_encoding.py", "colmap_hyd.py"):
+        try:
+            with open(os.path.join(folder, name), "rb") as handle:
+                digest.update(handle.read())
+        except OSError:
+            digest.update(name.encode())
+    versions = (np.__version__, matplotlib.__version__, PIL.__version__, scipy.__version__,
+                sf.__version__, getattr(torch, "__version__", "none"))
+    digest.update(repr([str(version) for version in versions]).encode())
+    return digest.hexdigest()[:16]
+
+
+def render_settings_version() -> str:
+    """Names everything but the request that decides how a spectrogram looks."""
+    return render_key_digest(
+        _renderer_version(), sorted(_AUTO_CONTRAST.items()), sorted(_DISPLAY_PROCESSING.items())
+    )[:12]
+
+
+def _render_digest(kind: str, key: Any) -> str:
+    return render_key_digest(kind, render_settings_version(), key)
 
 
 def set_cache_sizes(maxsize: int) -> None:
@@ -305,6 +462,12 @@ def modal_page_seconds_options(page_seconds: Optional[float]) -> list:
     if page_seconds > MODAL_PAGE_SECONDS_CLOSE:
         options.add(MODAL_PAGE_SECONDS_CLOSE)
     return sorted(options, reverse=True)
+
+
+def modal_tile_seconds(cfg: Optional[Dict[str, Any]]) -> Optional[float]:
+    """Seconds of a long clip each of its modal images covers; None for one image."""
+    options = modal_page_seconds_options(get_modal_page_seconds(cfg))
+    return min(options) if options else None
 
 
 def get_spectrogram_render_settings(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -509,6 +672,7 @@ def _clear_render_caches() -> None:
         (_SPECTROGRAM_CACHE_LOCK, spectrogram_cache),
         (_AUDIO_SPECTROGRAM_CACHE_LOCK, audio_spectrogram_cache),
         (_IMAGE_CACHE_LOCK, image_cache),
+        (_HEADER_CACHE_LOCK, spectrogram_header_cache),
     ):
         with lock:
             cache.clear()
@@ -558,13 +722,17 @@ def equalize_frequency_rows(psd: np.ndarray) -> np.ndarray:
 
 
 def _compute_color_limit_summary(psd: np.ndarray) -> Dict[str, float]:
-    psd_valid = psd[np.isfinite(psd)]
+    psd = np.asarray(psd)
+    # NaN and infinities show in the extremes, so most spectrograms, which have
+    # none, are measured without copying them first.
+    extremes = (float(psd.min()), float(psd.max())) if psd.size else (np.nan, np.nan)
+    psd_valid = psd.reshape(-1) if np.isfinite(extremes).all() else psd[np.isfinite(psd)]
     if len(psd_valid) > 0:
-        data_min = float(np.min(psd_valid))
-        data_max = float(np.max(psd_valid))
+        data_min = float(np.min(psd_valid)) if psd_valid.size != psd.size else extremes[0]
+        data_max = float(np.max(psd_valid)) if psd_valid.size != psd.size else extremes[1]
         if _AUTO_CONTRAST["mode"] == "background":
-            heard = psd_valid[psd_valid > _SILENT_DB]
-            background = float(np.median(heard if heard.size else psd_valid))
+            heard = psd_valid if data_min > _SILENT_DB else psd_valid[psd_valid > _SILENT_DB]
+            background = _exact_median(heard if heard.size else psd_valid)
             auto_min = background - _AUTO_CONTRAST["below_db"]
             auto_max = background + _AUTO_CONTRAST["above_db"]
         else:
@@ -809,9 +977,16 @@ def _load_mat(mat_path: str):
     return None
 
 
-def _audio_cache_signature(audio_path: str) -> Tuple[str, int, int]:
-    st = os.stat(audio_path)
-    return (os.path.abspath(audio_path), int(st.st_mtime_ns), int(st.st_size))
+def _file_signature(path: str) -> Tuple[str, int, int]:
+    st = os.stat(path)
+    return (os.path.abspath(path), int(st.st_mtime_ns), int(st.st_size))
+
+
+def _mat_source_key(mat_path: str) -> Tuple[Any, ...]:
+    try:
+        return ("mat", *_file_signature(mat_path))
+    except OSError:
+        return ("mat", os.path.abspath(mat_path))
 
 
 def _audio_spectrogram_cache_key(
@@ -823,7 +998,7 @@ def _audio_spectrogram_cache_key(
     freq_max_hz: float,
 ) -> Tuple[Any, ...]:
     return (
-        _audio_cache_signature(audio_path),
+        _file_signature(audio_path),
         float(win_dur_s),
         float(overlap),
         float(freq_min_hz),
@@ -857,6 +1032,50 @@ def _downsample_audio_for_requested_band(
         return audio, sample_rate
 
     return np.asarray(downsampled, dtype=np.float32), target_rate
+
+
+# Cells of one block of frames' full spectrum (about 32 MB as complex numbers).
+_STFT_BLOCK_CELLS = 4_000_000
+
+
+def _band_levels_db(
+    audio: np.ndarray, win_len: int, hop_len: int, row_start: int, row_end: int
+) -> np.ndarray:
+    """Levels of frequency rows ``row_start:row_end`` in dB under the loudest
+    bin at any frequency.
+
+    Worked out a block of frames at a time, keeping only the rows asked for:
+    the same numbers as transforming the whole clip at once, which needs many
+    times the memory and slows to a crawl when several clips are drawn together."""
+    samples = torch.from_numpy(np.asarray(audio, dtype=np.float32))
+    window = torch.hann_window(win_len, periodic=True, dtype=torch.float32, device="cpu")
+    frames = 1 + (samples.numel() - win_len) // hop_len
+    levels = np.empty((row_end - row_start, frames), dtype=np.float32)
+    levels_t = torch.from_numpy(levels)
+    block = max(32, _STFT_BLOCK_CELLS // (win_len // 2 + 1))
+    max_power = 0.0
+    with torch.inference_mode():
+        for start in range(0, frames, block):
+            end = min(frames, start + block)
+            spectrum = torch.stft(
+                samples[start * hop_len:(end - 1) * hop_len + win_len],
+                n_fft=win_len,
+                hop_length=hop_len,
+                win_length=win_len,
+                window=window,
+                center=False,
+                return_complex=True,
+            )
+            power = torch.abs(spectrum).pow(2.0)
+            max_power = max(max_power, float(power.max().item()))
+            levels_t[:, start:end] = power[row_start:row_end]
+        if max_power > 0.0:
+            for start in range(0, levels.shape[0], 64):
+                rows = levels_t[start:start + 64]
+                rows.copy_(10.0 * torch.log10(torch.clamp(rows / max_power, min=1e-10)))
+        else:
+            levels.fill(-100.0)
+    return levels
 
 
 def _load_audio_spectrogram_torch(
@@ -903,30 +1122,7 @@ def _load_audio_spectrogram_torch(
     if audio.size < win_len:
         audio = np.pad(audio, (0, win_len - audio.size), mode="constant", constant_values=0.0)
 
-    audio_t = torch.from_numpy(audio).to(dtype=torch.float32, device="cpu")
-    window_t = torch.hann_window(win_len, periodic=True, dtype=torch.float32, device="cpu")
-
-    with torch.inference_mode():
-        spec_complex = torch.stft(
-            audio_t,
-            n_fft=win_len,
-            hop_length=hop_len,
-            win_length=win_len,
-            window=window_t,
-            center=False,
-            return_complex=True,
-        )
-        power = torch.abs(spec_complex).pow(2.0)
-        max_power = float(power.max().item()) if power.numel() else 0.0
-        if max_power > 0.0:
-            pdB = 10.0 * torch.log10(torch.clamp(power / max_power, min=1e-10))
-        else:
-            pdB = torch.full_like(power, -100.0)
-
     freq = torch.fft.rfftfreq(win_len, d=1.0 / float(sr)).cpu().numpy().astype(np.float64)
-    frames = pdB.shape[1]
-    time = ((np.arange(frames, dtype=np.float64) * float(hop_len)) + (0.5 * float(win_len))) / float(sr)
-
     freq_mask = (freq >= float(freq_min_hz)) & (freq <= float(freq_max_hz))
     if not np.any(freq_mask):
         logger.warning(
@@ -936,9 +1132,14 @@ def _load_audio_spectrogram_torch(
             audio_path,
         )
         return None
+    # Frequencies ascend, so the requested band is one run of rows.
+    in_band = np.flatnonzero(freq_mask)
+    psd = _band_levels_db(audio, win_len, hop_len, int(in_band[0]), int(in_band[-1]) + 1)
+    frames = psd.shape[1]
+    time = ((np.arange(frames, dtype=np.float64) * float(hop_len)) + (0.5 * float(win_len))) / float(sr)
 
     return {
-        "psd": pdB.cpu().numpy()[freq_mask, :].astype(np.float32),
+        "psd": psd,
         "freq": freq[freq_mask].astype(np.float64),
         "time": time.astype(np.float64),
         # Frame centres in seconds from the start of the clip's audio.
@@ -1011,7 +1212,7 @@ def load_audio_spectrogram_cached(
 def load_spectrogram_cached(mat_path: str):
     if not mat_path or not os.path.exists(mat_path):
         return None
-    key = os.path.abspath(mat_path)
+    key = _mat_source_key(mat_path)
     return _get_or_compute_cached(
         spectrogram_cache,
         key,
@@ -1065,7 +1266,7 @@ def resolve_item_spectrogram_with_key(
             _warn_audio_fallback_once(fallback_reason)
             return (
                 _with_render_source(spec, source="existing_fallback", reason=fallback_reason),
-                ("mat", os.path.abspath(mat_path), fallback_reason),
+                (*_mat_source_key(mat_path), fallback_reason),
             )
         _warn_audio_fallback_once("no_audio_no_mat")
         return None, None
@@ -1073,7 +1274,7 @@ def resolve_item_spectrogram_with_key(
     # Default: use existing spectrogram first.
     if mat_path and os.path.exists(mat_path):
         spec = load_spectrogram_cached(mat_path)
-        return _with_render_source(spec, source="existing"), ("mat", os.path.abspath(mat_path))
+        return _with_render_source(spec, source="existing"), _mat_source_key(mat_path)
     if audio_path and os.path.exists(audio_path):
         key = _audio_spectrogram_cache_key(
             audio_path,
@@ -1109,6 +1310,100 @@ def resolve_item_spectrogram(
     return spec
 
 
+def _spectrogram_header(spec: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """``spec`` without its levels: "psd" keeps its shape but holds no data."""
+    if spec is None:
+        return None
+    psd = np.asarray(spec["psd"])
+    header = {name: value for name, value in spec.items() if name != "psd"}
+    header["psd"] = np.broadcast_to(np.zeros((), dtype=psd.dtype), psd.shape)
+    header["_header_only"] = True
+    header["_color_summary"] = dict(_spectrogram_color_summary(spec))
+    return header
+
+
+def _pack_spectrogram_header(header: Dict[str, Any]) -> Optional[bytes]:
+    arrays = {
+        name: value for name, value in header.items()
+        if isinstance(value, np.ndarray) and name != "psd"
+    }
+    details = {
+        "shape": list(header["psd"].shape),
+        "dtype": header["psd"].dtype.str,
+        "values": {name: value for name, value in header.items() if name != "psd" and name not in arrays},
+    }
+    buffer = BytesIO()
+    try:
+        text = json.dumps(details).encode("utf-8")
+        np.savez(buffer, _details=np.frombuffer(text, dtype=np.uint8), **arrays)
+    except (TypeError, ValueError):
+        return None
+    return buffer.getvalue()
+
+
+def _unpack_spectrogram_header(data: Optional[bytes]) -> Optional[Dict[str, Any]]:
+    if not data:
+        return None
+    try:
+        with np.load(BytesIO(data), allow_pickle=False) as stored:
+            details = json.loads(stored["_details"].tobytes().decode("utf-8"))
+            header = {name: stored[name] for name in stored.files if name != "_details"}
+        header.update(details["values"])
+        header["psd"] = np.broadcast_to(
+            np.zeros((), dtype=np.dtype(details["dtype"])), tuple(details["shape"])
+        )
+    except Exception:
+        logger.warning("Ignoring an unreadable spectrogram header in the render cache")
+        return None
+    return header
+
+
+def _drawn_from_own_source(spec: Optional[Dict[str, Any]], source_key: Any) -> bool:
+    """False for a stand-in, such as a stored spectrogram shown because the
+    audio could not be read just now: those are not kept on disk."""
+    if not isinstance(spec, dict) or not isinstance(source_key, tuple) or not source_key:
+        return False
+    return spec.get("_render_source") == {
+        "audio": "audio_generated", "mat": "existing", "audio-fallback": "audio_fallback",
+    }.get(source_key[0])
+
+
+def resolve_item_spectrogram_header(
+    item: Optional[Dict[str, Any]],
+    cfg: Optional[Dict[str, Any]],
+    *,
+    y_axis_min_hz: Any = None,
+    y_axis_max_hz: Any = None,
+) -> Optional[Dict[str, Any]]:
+    """A clip's axes, size and contrast, without loading or computing its
+    spectrogram again when they are already known."""
+    limits = {"y_axis_min_hz": y_axis_min_hz, "y_axis_max_hz": y_axis_max_hz}
+    source_key = _item_spectrogram_generation_key(item, cfg, **limits)
+    if source_key is None:
+        return _spectrogram_header(resolve_item_spectrogram(item, cfg, **limits))
+    source = get_spectrogram_render_settings(cfg).get("source")
+    cache_key = ("header", source, source_key)
+
+    def _load():
+        digest = _render_digest("header", cache_key)
+        header = _unpack_spectrogram_header(_render_disk_cache.get(digest))
+        if header is None:
+            header = _spectrogram_header(resolve_item_spectrogram(item, cfg, **limits))
+            if _drawn_from_own_source(header, source_key):
+                packed = _pack_spectrogram_header(header)
+                if packed:
+                    _render_disk_cache.put(digest, packed)
+        return header
+
+    header = _get_or_compute_cached(
+        spectrogram_header_cache, cache_key, _HEADER_CACHE_LOCK, _HEADER_INFLIGHT, _load
+    )
+    if header is None:
+        with _HEADER_CACHE_LOCK:
+            spectrogram_header_cache.pop(cache_key, None)
+    return header
+
+
 def spectrogram_time_span(
     item: Optional[Dict[str, Any]],
     cfg: Optional[Dict[str, Any]],
@@ -1120,9 +1415,9 @@ def spectrogram_time_span(
 
     Plots start their time axis at their own first frame (``time - time[0]``),
     which is half a window into the clip, so ranges with different windows
-    need this to line up. Uses the cached spectrogram the image route reuses.
+    need this to line up.
     """
-    spectrogram = resolve_item_spectrogram(
+    spectrogram = resolve_item_spectrogram_header(
         item,
         cfg,
         y_axis_min_hz=y_axis_min_hz,
@@ -1250,7 +1545,7 @@ def _item_spectrogram_generation_key(
 
     mat_path = item.get("mat_path")
     if mat_path and os.path.exists(mat_path):
-        return ("mat", os.path.abspath(mat_path))
+        return _mat_source_key(mat_path)
 
     audio_path = item.get("audio_path")
     if audio_path and os.path.exists(audio_path):
@@ -1334,7 +1629,7 @@ def _item_image_generation_key(
     else:
         mat_path = item.get("mat_path")
         if mat_path and os.path.exists(mat_path):
-            source_key = ("mat", os.path.abspath(mat_path))
+            source_key = _mat_source_key(mat_path)
 
     if source_key is None:
         return None
@@ -1351,408 +1646,34 @@ def _item_image_generation_key(
     )
 
 
-def _prefetch_item_image(
-    item: dict,
-    *,
-    cfg: Optional[Dict[str, Any]],
-    colormap: str,
-    y_axis_scale: str,
-    y_axis_min_hz: Any,
-    y_axis_max_hz: Any,
-    color_min: Any,
-    color_max: Any,
-    dedupe_key: Tuple[Any, ...],
-) -> None:
-    try:
-        generate_item_image_cached(
-            item,
-            cfg,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-        )
-    except Exception:
-        logger.exception("Background image prefetch failed for item=%s", item.get("item_id"))
-    finally:
-        with _PREFETCH_LOCK:
-            _PREFETCH_PENDING_KEYS.discard(dedupe_key)
-
-
-def prefetch_page_images_in_background(
-    page_items: Any,
-    cfg: Optional[Dict[str, Any]],
-    *,
-    colormap: str = "default",
-    y_axis_scale: str = "linear",
-    y_axis_min_hz: Any = None,
-    y_axis_max_hz: Any = None,
-    color_min: Any = None,
-    color_max: Any = None,
-) -> int:
-    submitted = 0
-    items = page_items if isinstance(page_items, list) else []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-
-        image_key = _item_image_generation_key(
-            item,
-            cfg,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-        )
-        if image_key is None:
-            continue
-        if _cache_contains(image_cache, image_key, _IMAGE_CACHE_LOCK):
-            continue
-
-        dedupe_key = ("item_image", image_key)
-        with _PREFETCH_LOCK:
-            if dedupe_key in _PREFETCH_PENDING_KEYS:
-                continue
-            _PREFETCH_PENDING_KEYS.add(dedupe_key)
-
-        _PREFETCH_EXECUTOR.submit(
-            _prefetch_item_image,
-            item,
-            cfg=cfg,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-            dedupe_key=dedupe_key,
-        )
-        submitted += 1
-
-    return submitted
-
-
-def _prefetch_item_modal_spectrogram(
-    item: dict,
-    *,
-    cfg: Optional[Dict[str, Any]],
-    y_axis_min_hz: Any,
-    y_axis_max_hz: Any,
-    dedupe_key: Tuple[Any, ...],
-) -> None:
-    try:
-        resolve_item_spectrogram(
-            item,
-            cfg,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-        )
-    except Exception:
-        logger.exception("Background modal spectrogram prefetch failed for item=%s", item.get("item_id"))
-    finally:
-        with _PREFETCH_LOCK:
-            _PREFETCH_PENDING_KEYS.discard(dedupe_key)
-
-
-def prefetch_page_modal_spectrograms_in_background(
-    page_items: Any,
+def prefetch_modal_spectrogram_in_background(
+    item: Any,
     cfg: Optional[Dict[str, Any]],
     *,
     y_axis_min_hz: Any = None,
     y_axis_max_hz: Any = None,
+    priority: int = PRIORITY_THIS_PAGE,
+    batch: Optional[int] = None,
 ) -> int:
-    submitted = 0
-    items = page_items if isinstance(page_items, list) else []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-
-        spectrogram_key = _item_spectrogram_generation_key(
-            item,
-            cfg,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-        )
-        if spectrogram_key is None:
-            continue
-
-        dedupe_key = ("modal_spectrogram", spectrogram_key)
-        with _PREFETCH_LOCK:
-            if dedupe_key in _PREFETCH_PENDING_KEYS:
-                continue
-            _PREFETCH_PENDING_KEYS.add(dedupe_key)
-
-        _PREFETCH_EXECUTOR.submit(
-            _prefetch_item_modal_spectrogram,
-            item,
-            cfg=cfg,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            dedupe_key=dedupe_key,
-        )
-        submitted += 1
-
-    return submitted
-
-
-def _prefetch_item_modal_image(
-    item: dict,
-    *,
-    cfg: Optional[Dict[str, Any]],
-    colormap: str,
-    y_axis_scale: str,
-    y_axis_min_hz: Any,
-    y_axis_max_hz: Any,
-    color_min: Any,
-    color_max: Any,
-    max_width: Any,
-    max_height: Any,
-    dedupe_key: Tuple[Any, ...],
-) -> None:
-    try:
-        generate_item_modal_image_cached(
-            item,
-            cfg,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-            max_width=max_width,
-            max_height=max_height,
-        )
-    except Exception:
-        logger.exception("Background modal image prefetch failed for item=%s", item.get("item_id"))
-    finally:
-        with _PREFETCH_LOCK:
-            _PREFETCH_PENDING_KEYS.discard(dedupe_key)
-
-
-def prefetch_modal_images_in_background(
-    items: Any,
-    cfg: Optional[Dict[str, Any]],
-    *,
-    colormap: str,
-    y_axis_scale: str,
-    y_axis_min_hz: Any = None,
-    y_axis_max_hz: Any = None,
-    color_min: Any = None,
-    color_max: Any = None,
-    max_width: Any = None,
-    max_height: Any = None,
-) -> int:
-    submitted = 0
-    for item in items if isinstance(items, list) else []:
-        base_key = _item_image_generation_key(
-            item,
-            cfg,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-        )
-        if base_key is None:
-            continue
-        image_key = (
-            "modal_full_resolution",
-            None,
-            None,
-            None,
-            None,
-            _bounded_modal_pixel_dimension(max_width),
-            _bounded_modal_pixel_dimension(max_height),
-        ) + tuple(base_key)
-        if _cache_contains(image_cache, image_key, _IMAGE_CACHE_LOCK):
-            continue
-        dedupe_key = ("modal_image", image_key)
-        with _PREFETCH_LOCK:
-            if dedupe_key in _PREFETCH_PENDING_KEYS:
-                continue
-            _PREFETCH_PENDING_KEYS.add(dedupe_key)
-        _PREFETCH_EXECUTOR.submit(
-            _prefetch_item_modal_image,
-            item,
-            cfg=cfg,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-            max_width=max_width,
-            max_height=max_height,
-            dedupe_key=dedupe_key,
-        )
-        submitted += 1
-    return submitted
-
-
-def _prefetch_item_audio_spectrogram(
-    item: dict,
-    *,
-    render_cfg: Dict[str, Any],
-    dedupe_key: Tuple[Any, ...],
-) -> None:
-    try:
-        audio_path = item.get("audio_path")
-        if not audio_path or not os.path.exists(audio_path):
-            return
-        load_audio_spectrogram_cached(
-            audio_path,
-            win_dur_s=float(render_cfg["win_dur_s"]),
-            overlap=float(render_cfg["overlap"]),
-            freq_min_hz=float(render_cfg["freq_min_hz"]),
-            freq_max_hz=float(render_cfg["freq_max_hz"]),
-        )
-    except Exception:
-        logger.exception("Background spectrogram prefetch failed for item=%s", item.get("item_id"))
-    finally:
-        with _PREFETCH_LOCK:
-            _PREFETCH_PENDING_KEYS.discard(dedupe_key)
-
-
-def prefetch_page_items_in_background(
-    page_items: Any,
-    cfg: Optional[Dict[str, Any]],
-    *,
-    colormap: str = "default",
-    y_axis_scale: str = "linear",
-    y_axis_min_hz: Any = None,
-    y_axis_max_hz: Any = None,
-    color_min: Any = None,
-    color_max: Any = None,
-) -> int:
-    render_cfg = get_spectrogram_render_settings(cfg)
-    source = str(render_cfg.get("source", SPECTROGRAM_SOURCE_EXISTING))
-    if source != SPECTROGRAM_SOURCE_AUDIO_GENERATED:
+    """Work out a clip's spectrogram while nobody is waiting for one."""
+    limits = {"y_axis_min_hz": y_axis_min_hz, "y_axis_max_hz": y_axis_max_hz}
+    spectrogram_key = _item_spectrogram_generation_key(item, cfg, **limits)
+    if spectrogram_key is None:
         return 0
-    if torch is None:
-        return 0
-
-    submitted = 0
-    items = page_items if isinstance(page_items, list) else []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-
-        item_render_cfg = get_effective_item_spectrogram_render_settings(
-            item,
-            cfg,
-            custom_freq_min_hz=y_axis_min_hz,
-            custom_freq_max_hz=y_axis_max_hz,
+    return int(
+        background_renderer.submit(
+            ("modal_spectrogram", spectrogram_key),
+            lambda: resolve_item_spectrogram_header(item, cfg, **limits),
+            priority=priority,
+            batch=background_renderer.new_batch() if batch is None else batch,
         )
-        audio_key = _item_audio_generation_key(
-            item,
-            render_cfg=item_render_cfg,
-        )
-        if audio_key is None:
-            continue
-        if _cache_contains(audio_spectrogram_cache, audio_key, _AUDIO_SPECTROGRAM_CACHE_LOCK):
-            continue
-
-        dedupe_key = ("audio_spec", audio_key)
-        with _PREFETCH_LOCK:
-            if dedupe_key in _PREFETCH_PENDING_KEYS:
-                continue
-            _PREFETCH_PENDING_KEYS.add(dedupe_key)
-
-        _PREFETCH_EXECUTOR.submit(
-            _prefetch_item_audio_spectrogram,
-            item,
-            render_cfg=item_render_cfg,
-            dedupe_key=dedupe_key,
-        )
-        submitted += 1
-
-    return submitted
+    )
 
 
-def schedule_prefetch_for_future_pages(
-    all_items: Any,
-    *,
-    current_page: int,
-    items_per_page: int,
-    cfg: Optional[Dict[str, Any]],
-    colormap: str = "default",
-    y_axis_scale: str = "linear",
-    y_axis_min_hz: Any = None,
-    y_axis_max_hz: Any = None,
-    color_min: Any = None,
-    color_max: Any = None,
-    pages_ahead: int = 1,
-) -> int:
-    items = all_items if isinstance(all_items, list) else []
-    if not items:
-        return 0
-    if items_per_page <= 0:
-        return 0
-    if pages_ahead <= 0:
-        return 0
-
-    total_items = len(items)
-    total_pages = max(1, (total_items + items_per_page - 1) // items_per_page)
-    page_index = max(0, min(int(current_page or 0), total_pages - 1))
-    last_page = min(total_pages - 1, page_index + int(pages_ahead))
-    submitted = 0
-
-    for idx in range(page_index + 1, last_page + 1):
-        start_idx = idx * items_per_page
-        end_idx = start_idx + items_per_page
-        submitted += prefetch_page_images_in_background(
-            items[start_idx:end_idx],
-            cfg,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-        )
-    return submitted
-
-
-def schedule_modal_prefetch_for_future_pages(
-    all_items: Any,
-    *,
-    current_page: int,
-    items_per_page: int,
-    cfg: Optional[Dict[str, Any]],
-    y_axis_min_hz: Any = None,
-    y_axis_max_hz: Any = None,
-    pages_ahead: int = 1,
-) -> int:
-    items = all_items if isinstance(all_items, list) else []
-    if not items:
-        return 0
-    if items_per_page <= 0:
-        return 0
-    if pages_ahead <= 0:
-        return 0
-
-    total_items = len(items)
-    total_pages = max(1, (total_items + items_per_page - 1) // items_per_page)
-    page_index = max(0, min(int(current_page or 0), total_pages - 1))
-    last_page = min(total_pages - 1, page_index + int(pages_ahead))
-    submitted = 0
-
-    for idx in range(page_index + 1, last_page + 1):
-        start_idx = idx * items_per_page
-        end_idx = start_idx + items_per_page
-        submitted += prefetch_page_modal_spectrograms_in_background(
-            items[start_idx:end_idx],
-            cfg,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-        )
-
-    return submitted
+def _png_data_uri(png: Any) -> Optional[str]:
+    if not isinstance(png, (bytes, bytearray)):
+        return png or None
+    return f"data:image/png;base64,{base64.b64encode(png).decode('ascii')}"
 
 
 def generate_image_cached(
@@ -1766,8 +1687,7 @@ def generate_image_cached(
     color_max: Any = None,
 ):
     cache_key = (
-        "mat",
-        mat_path,
+        _mat_source_key(mat_path),
         colormap,
         y_axis_scale,
         _display_limit_cache_token(y_axis_min_hz),
@@ -1816,7 +1736,105 @@ def _generate_image(
     )
 
 
-def generate_item_image_cached(
+def _item_image_key(
+    item: Optional[Dict[str, Any]],
+    cfg: Optional[Dict[str, Any]],
+    *,
+    colormap: str,
+    y_axis_scale: str,
+    y_axis_min_hz: Any,
+    y_axis_max_hz: Any,
+    color_min: Any,
+    color_max: Any,
+) -> Tuple[Optional[Tuple[Any, ...]], Any, Any]:
+    """What a clip's image depends on, and the frequency limits it is drawn with."""
+    limits = resolve_item_display_frequency_limits(
+        item,
+        cfg,
+        custom_freq_min_hz=y_axis_min_hz,
+        custom_freq_max_hz=y_axis_max_hz,
+    )
+    key = _item_image_generation_key(
+        item,
+        cfg,
+        colormap=colormap,
+        y_axis_scale=y_axis_scale,
+        y_axis_min_hz=limits[0],
+        y_axis_max_hz=limits[1],
+        color_min=color_min,
+        color_max=color_max,
+    )
+    if key is None:
+        # Not drawn from the configured source; only trying shows from what.
+        spectrogram, source_key = resolve_item_spectrogram_with_key(
+            item, cfg, y_axis_min_hz=limits[0], y_axis_max_hz=limits[1]
+        )
+        if spectrogram is not None:
+            key = (
+                "item",
+                source_key,
+                str(colormap or "default"),
+                str(y_axis_scale or "linear"),
+                _display_limit_cache_token(limits[0]),
+                _display_limit_cache_token(limits[1]),
+                _display_limit_cache_token(color_min),
+                _display_limit_cache_token(color_max),
+            )
+    return key, limits[0], limits[1]
+
+
+def _cached_item_png(
+    cache_key: Tuple[Any, ...],
+    source_key: Any,
+    item: Optional[Dict[str, Any]],
+    cfg: Optional[Dict[str, Any]],
+    y_axis_min_hz: Any,
+    y_axis_max_hz: Any,
+    draw: Callable[[Dict[str, np.ndarray]], Optional[bytes]],
+) -> Optional[bytes]:
+    """The picture from memory, else from disk, else drawn now."""
+    def _load_or_draw():
+        digest = _render_digest("png", cache_key)
+        png = _render_disk_cache.get(digest)
+        if png is not None:
+            return png
+        spectrogram, _ = resolve_item_spectrogram_with_key(
+            item, cfg, y_axis_min_hz=y_axis_min_hz, y_axis_max_hz=y_axis_max_hz
+        )
+        if spectrogram is None:
+            return None
+        png = draw(spectrogram)
+        if png and _drawn_from_own_source(spectrogram, source_key):
+            _render_disk_cache.put(digest, png)
+        return png
+
+    return _get_or_compute_cached(
+        image_cache, cache_key, _IMAGE_CACHE_LOCK, _IMAGE_INFLIGHT, _load_or_draw
+    )
+
+
+def item_image_version(
+    item: Optional[Dict[str, Any]],
+    cfg: Optional[Dict[str, Any]],
+    *,
+    tile: Tuple[Any, ...] = (),
+    colormap: str = "default",
+    y_axis_scale: str = "linear",
+    y_axis_min_hz: Any = None,
+    y_axis_max_hz: Any = None,
+    color_min: Any = None,
+    color_max: Any = None,
+) -> Optional[str]:
+    """Names the picture a request gets (an ETag), without drawing it."""
+    key, _, _ = _item_image_key(
+        item, cfg, colormap=colormap, y_axis_scale=y_axis_scale,
+        y_axis_min_hz=y_axis_min_hz, y_axis_max_hz=y_axis_max_hz,
+        color_min=color_min, color_max=color_max,
+    )
+    return None if key is None else _render_digest("etag", (tuple(tile), key))[:32]
+
+
+def render_item_image(
     item: Optional[Dict[str, Any]],
     cfg: Optional[Dict[str, Any]],
     *,
@@ -1826,76 +1844,18 @@ def generate_item_image_cached(
     y_axis_max_hz: Any = None,
     color_min: Any = None,
     color_max: Any = None,
-) -> Optional[str]:
-    display_y_min_hz, display_y_max_hz = resolve_item_display_frequency_limits(
-        item,
-        cfg,
-        custom_freq_min_hz=y_axis_min_hz,
-        custom_freq_max_hz=y_axis_max_hz,
+) -> Optional[bytes]:
+    """A clip's card image as PNG."""
+    cache_key, display_y_min_hz, display_y_max_hz = _item_image_key(
+        item, cfg, colormap=colormap, y_axis_scale=y_axis_scale,
+        y_axis_min_hz=y_axis_min_hz, y_axis_max_hz=y_axis_max_hz,
+        color_min=color_min, color_max=color_max,
     )
-    cache_key = _item_image_generation_key(
-        item,
-        cfg,
-        colormap=colormap,
-        y_axis_scale=y_axis_scale,
-        y_axis_min_hz=display_y_min_hz,
-        y_axis_max_hz=display_y_max_hz,
-        color_min=color_min,
-        color_max=color_max,
-    )
-
-    def _resolve_and_render():
-        spectrogram, _ = resolve_item_spectrogram_with_key(
-            item,
-            cfg,
-            y_axis_min_hz=display_y_min_hz,
-            y_axis_max_hz=display_y_max_hz,
-        )
-        if spectrogram is None:
-            return None
-        return _generate_image_from_spectrogram_data(
-            spectrogram,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=display_y_min_hz,
-            y_axis_max_hz=display_y_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-        )
-
-    if cache_key is not None:
-        return _get_or_compute_cached(
-            image_cache,
-            cache_key,
-            _IMAGE_CACHE_LOCK,
-            _IMAGE_INFLIGHT,
-            _resolve_and_render,
-        )
-
-    spectrogram, source_key = resolve_item_spectrogram_with_key(
-        item,
-        cfg,
-        y_axis_min_hz=display_y_min_hz,
-        y_axis_max_hz=display_y_max_hz,
-    )
-    if spectrogram is None:
+    if cache_key is None:
         return None
-    cache_key = (
-        "item",
-        source_key,
-        colormap,
-        y_axis_scale,
-        _display_limit_cache_token(display_y_min_hz),
-        _display_limit_cache_token(display_y_max_hz),
-        _display_limit_cache_token(color_min),
-        _display_limit_cache_token(color_max),
-    )
-    return _get_or_compute_cached(
-        image_cache,
-        cache_key,
-        _IMAGE_CACHE_LOCK,
-        _IMAGE_INFLIGHT,
-        lambda: _generate_image_from_spectrogram_data(
+    return _cached_item_png(
+        cache_key, cache_key[1], item, cfg, display_y_min_hz, display_y_max_hz,
+        lambda spectrogram: _draw_card_png(
             spectrogram,
             colormap=colormap,
             y_axis_scale=y_axis_scale,
@@ -1907,7 +1867,16 @@ def generate_item_image_cached(
     )
 
 
-def generate_item_modal_image_cached(
+def generate_item_image_cached(
+    item: Optional[Dict[str, Any]],
+    cfg: Optional[Dict[str, Any]],
+    **display: Any,
+) -> Optional[str]:
+    """``render_item_image`` as a data URI."""
+    return _png_data_uri(render_item_image(item, cfg, **display))
+
+
+def render_item_modal_image(
     item: Optional[Dict[str, Any]],
     cfg: Optional[Dict[str, Any]],
     *,
@@ -1923,72 +1892,14 @@ def generate_item_modal_image_cached(
     tile_column_end: Any = None,
     max_width: Any = None,
     max_height: Any = None,
-) -> Optional[str]:
+) -> Optional[bytes]:
     """Render a lossless PNG capped to the browser's useful display resolution."""
-    display_y_min_hz, display_y_max_hz = resolve_item_display_frequency_limits(
-        item,
-        cfg,
-        custom_freq_min_hz=y_axis_min_hz,
-        custom_freq_max_hz=y_axis_max_hz,
+    base_key, display_y_min_hz, display_y_max_hz = _item_image_key(
+        item, cfg, colormap=colormap, y_axis_scale=y_axis_scale,
+        y_axis_min_hz=y_axis_min_hz, y_axis_max_hz=y_axis_max_hz,
+        color_min=color_min, color_max=color_max,
     )
-    base_key = _item_image_generation_key(
-        item,
-        cfg,
-        colormap=colormap,
-        y_axis_scale=y_axis_scale,
-        y_axis_min_hz=display_y_min_hz,
-        y_axis_max_hz=display_y_max_hz,
-        color_min=color_min,
-        color_max=color_max,
-    )
-
-    def _resolve_and_render():
-        spectrogram, _ = resolve_item_spectrogram_with_key(
-            item,
-            cfg,
-            y_axis_min_hz=display_y_min_hz,
-            y_axis_max_hz=display_y_max_hz,
-        )
-        if spectrogram is None:
-            return None
-        return _generate_modal_image_from_spectrogram_data(
-            spectrogram,
-            colormap=colormap,
-            color_min=color_min,
-            color_max=color_max,
-            tile_row_start=tile_row_start,
-            tile_row_end=tile_row_end,
-            tile_column_start=tile_column_start,
-            tile_column_end=tile_column_end,
-            max_width=max_width,
-            max_height=max_height,
-        )
-
-    if base_key is not None:
-        cache_key = (
-            "modal_full_resolution",
-            tile_row_start,
-            tile_row_end,
-            tile_column_start,
-            tile_column_end,
-            _bounded_modal_pixel_dimension(max_width),
-            _bounded_modal_pixel_dimension(max_height),
-        ) + tuple(base_key)
-        return _get_or_compute_cached(
-            image_cache,
-            cache_key,
-            _IMAGE_CACHE_LOCK,
-            _IMAGE_INFLIGHT,
-            _resolve_and_render,
-        )
-
-    spectrogram, source_key = resolve_item_spectrogram_with_key(
-        item,
-        cfg,
-        y_axis_min_hz=display_y_min_hz,
-        y_axis_max_hz=display_y_max_hz,
-    )
-    if spectrogram is None:
+    if base_key is None:
         return None
     cache_key = (
         "modal_full_resolution",
@@ -1998,20 +1909,10 @@ def generate_item_modal_image_cached(
         tile_column_end,
         _bounded_modal_pixel_dimension(max_width),
         _bounded_modal_pixel_dimension(max_height),
-        source_key,
-        str(colormap or "default"),
-        str(y_axis_scale or "linear"),
-        _display_limit_cache_token(display_y_min_hz),
-        _display_limit_cache_token(display_y_max_hz),
-        _display_limit_cache_token(color_min),
-        _display_limit_cache_token(color_max),
-    )
-    return _get_or_compute_cached(
-        image_cache,
-        cache_key,
-        _IMAGE_CACHE_LOCK,
-        _IMAGE_INFLIGHT,
-        lambda: _generate_modal_image_from_spectrogram_data(
+    ) + tuple(base_key)
+    return _cached_item_png(
+        cache_key, base_key[1], item, cfg, display_y_min_hz, display_y_max_hz,
+        lambda spectrogram: _draw_modal_png(
             spectrogram,
             colormap=colormap,
             color_min=color_min,
@@ -2027,6 +1928,13 @@ def generate_item_modal_image_cached(
 
 
 def _generate_modal_image_from_spectrogram_data(
+    spectrogram: Dict[str, np.ndarray], **display: Any
+) -> Optional[str]:
+    """``_draw_modal_png`` as a data URI."""
+    return _png_data_uri(_draw_modal_png(spectrogram, **display))
+
+
+def _draw_modal_png(
     spectrogram: Dict[str, np.ndarray],
     *,
     colormap: str,
@@ -2038,7 +1946,7 @@ def _generate_modal_image_from_spectrogram_data(
     tile_column_end: Any = None,
     max_width: Any = None,
     max_height: Any = None,
-) -> Optional[str]:
+) -> Optional[bytes]:
     plot_axes = _prepare_spectrogram_plot_axes(spectrogram)
     psd = np.asarray(plot_axes["psd"])
     requested_min = _optional_float(color_min)
@@ -2046,18 +1954,13 @@ def _generate_modal_image_from_spectrogram_data(
     if requested_min is not None and requested_max is not None and requested_max > requested_min:
         vmin, vmax = requested_min, requested_max
     else:
-        color_summary = _compute_color_limit_summary(psd)
+        color_summary = _spectrogram_color_summary(spectrogram)
         vmin, vmax = _resolve_color_limits(
             color_min=color_min,
             color_max=color_max,
             auto_min=color_summary["auto_min"],
             auto_max=color_summary["auto_max"],
         )
-    if colormap == "hydrophone":
-        cmap = mcolors.ListedColormap(colmap_hyd_py(36, 3))
-    else:
-        cmap = "viridis"
-
     rows, columns = psd.shape
     try:
         row_start = 0 if tile_row_start is None else int(tile_row_start)
@@ -2079,22 +1982,17 @@ def _generate_modal_image_from_spectrogram_data(
         max_height=max_height,
     )
 
-    buffer = BytesIO()
-    with _MATPLOTLIB_RENDER_LOCK:
-        imsave(
-            buffer,
-            rendered_psd,
-            format="png",
-            cmap=cmap,
-            vmin=vmin,
-            vmax=vmax,
-            origin="lower",
-        )
-    data = base64.b64encode(buffer.getbuffer()).decode("utf8")
-    return f"data:image/png;base64,{data}"
+    return encode_colormapped_png(rendered_psd, colormap=colormap, vmin=vmin, vmax=vmax)
 
 
 def _generate_image_from_spectrogram_data(
+    spectrogram: Optional[Dict[str, np.ndarray]], *args: Any, **display: Any
+) -> Optional[str]:
+    """``_draw_card_png`` as a data URI."""
+    return _png_data_uri(_draw_card_png(spectrogram, *args, **display))
+
+
+def _draw_card_png(
     spectrogram: Dict[str, np.ndarray],
     colormap: str = "default",
     y_axis_scale: str = "linear",
@@ -2103,9 +2001,16 @@ def _generate_image_from_spectrogram_data(
     y_axis_max_hz: Any = None,
     color_min: Any = None,
     color_max: Any = None,
-) -> Optional[str]:
+) -> Optional[bytes]:
     if spectrogram is None:
         return None
+
+    plot_axes = _prepare_spectrogram_plot_axes(spectrogram)
+    psd = plot_axes["psd"]
+    if _DISPLAY_PROCESSING["shrink"] == "peak":
+        # Shrunk here, not by imshow's smoothing, so clicks survive the small card.
+        psd = fit_modal_matrix_to_pixel_bounds(psd, max_width=int(GRID_IMAGE_INCHES * GRID_IMAGE_DPI))
+    color_summary = _spectrogram_color_summary(spectrogram)
 
     with _MATPLOTLIB_RENDER_LOCK:
         fig = Figure(figsize=(GRID_IMAGE_INCHES, GRID_IMAGE_INCHES), facecolor="none")
@@ -2118,14 +2023,8 @@ def _generate_image_from_spectrogram_data(
         else:
             cmap = "viridis"
 
-        plot_axes = _prepare_spectrogram_plot_axes(spectrogram)
-        psd = plot_axes["psd"]
-        if _DISPLAY_PROCESSING["shrink"] == "peak":
-            # Shrunk here, not by imshow's smoothing, so clicks survive the small card.
-            psd = fit_modal_matrix_to_pixel_bounds(psd, max_width=int(GRID_IMAGE_INCHES * GRID_IMAGE_DPI))
         time_plot = plot_axes["time_plot"]
         freq_plot = np.asarray(plot_axes["freq_plot"], dtype=np.float64)
-        color_summary = _spectrogram_color_summary(spectrogram)
         vmin, vmax = _resolve_color_limits(
             color_min=color_min,
             color_max=color_max,
@@ -2201,8 +2100,7 @@ def _generate_image_from_spectrogram_data(
             edgecolor="none",
             dpi=GRID_IMAGE_DPI,
         )
-        data = base64.b64encode(buf.getbuffer()).decode("utf8")
-        return f"data:image/png;base64,{data}"
+    return shrink_png(buf.getvalue())
 
 
 def _build_modal_heatmap_transport(
@@ -2603,6 +2501,53 @@ def _modal_raster_tiles(
     return tiles
 
 
+def modal_image_sources(
+    item: Optional[Dict[str, Any]],
+    cfg: Optional[Dict[str, Any]],
+    image_source: str,
+    *,
+    tile_seconds: Optional[float],
+    y_axis_min_hz: Any = None,
+    y_axis_max_hz: Any = None,
+    color_min: Any = None,
+    color_max: Any = None,
+    max_width: Any = None,
+    max_height: Any = None,
+    transport_mode: str = MODAL_TRANSPORT_FLOAT32,
+) -> list:
+    """The image URLs ``create_spectrogram_figure`` will show this clip with."""
+    header = resolve_item_spectrogram_header(
+        item, cfg, y_axis_min_hz=y_axis_min_hz, y_axis_max_hz=y_axis_max_hz
+    )
+    if header is None:
+        return []
+    plot_axes = _prepare_spectrogram_plot_axes(header)
+    time_plot = plot_axes["time_plot"]
+    if _normalize_modal_transport_mode(transport_mode) != MODAL_TRANSPORT_FLOAT64:
+        time_plot = np.asarray(time_plot, dtype=np.float32)
+    summary = _spectrogram_color_summary(header)
+    zmin, zmax = _resolve_color_limits(
+        color_min=color_min,
+        color_max=color_max,
+        auto_min=summary["auto_min"],
+        auto_max=summary["auto_max"],
+    )
+    return [
+        tile["source"]
+        for tile in _modal_raster_tiles(
+            image_source,
+            np.asarray(time_plot, dtype=np.float64),
+            np.asarray(plot_axes["freq_plot"], dtype=np.float64),
+            tuple(header["psd"].shape),
+            zmin,
+            zmax,
+            target_width=max_width,
+            target_height=max_height,
+            tile_x_span=tile_seconds / plot_axes["x_to_seconds"] if tile_seconds else None,
+        )
+    ]
+
+
 def create_spectrogram_figure(
     spectrogram_data,
     colormap_value,
@@ -2720,9 +2665,8 @@ def create_spectrogram_figure(
         x_min, x_max, page_seconds / x_to_seconds if page_seconds else None
     )
     initial_x_range = list(page_windows[0]) if len(page_windows) > 1 else [x_min, x_max]
-    tile_x_span = (
-        min(page_seconds_options) / x_to_seconds if page_seconds_options else None
-    )
+    tile_seconds = modal_tile_seconds(cfg)
+    tile_x_span = tile_seconds / x_to_seconds if tile_seconds else None
 
     fig = go.Figure()
     raster_tiles = []
@@ -2950,7 +2894,9 @@ def create_item_spectrogram_figure(
         custom_freq_min_hz=y_axis_min_hz,
         custom_freq_max_hz=y_axis_max_hz,
     )
-    spectrogram = resolve_item_spectrogram(
+    # With the levels in images of their own, the figure needs only the axes.
+    resolve = resolve_item_spectrogram_header if image_source else resolve_item_spectrogram
+    spectrogram = resolve(
         item,
         cfg,
         y_axis_min_hz=display_y_min_hz,

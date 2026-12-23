@@ -8,6 +8,7 @@ from dash.exceptions import PreventUpdate
 from app.callbacks.common.debug import perf_debug
 from app.callbacks.modal.display_helpers import (
     build_modal_colorbar_ui,
+    list_range_panel_images,
     resolve_mode_value,
     resolve_mode_y_axis_limits,
 )
@@ -18,18 +19,20 @@ from app.components.audio_player import (
     create_modal_audio_player,
 )
 from app.services.modal_boxes import reference_box_extents
-from app.services.spectrogram_ranges import config_for_spectrogram_range, resolve_active_spectrogram_range
+from app.services.spectrogram_ranges import resolve_clip_display
 from app.services.verify_modal_cache import get_verify_modal_item
 from app.utils.audio_settings import get_modal_amplification
 from app.utils.audio_transport import prewarm_audio_delivery_paths
+from app.utils.background_render import PRIORITY_NEARBY_CLIP, PRIORITY_NEXT_CLIP
 from app.utils.image_processing import (
     create_item_spectrogram_figure,
     is_modal_prefetch_enabled,
-    prefetch_modal_images_in_background,
-    prefetch_page_modal_spectrograms_in_background,
+    prefetch_modal_spectrogram_in_background,
 )
 from app.utils.image_utils import (
     build_modal_image_request_src,
+    modal_image_sources_url,
+    prepare_images_in_background,
     resolve_modal_image_target,
     use_full_resolution_modal_image,
 )
@@ -37,6 +40,9 @@ from app.utils.image_utils import (
 
 MODAL_PREFETCH_NEXT_ITEMS = 6
 MODAL_PREFETCH_PREVIOUS_ITEMS = 2
+# Of those, the clips whose images the browser fetches before they are opened.
+MODAL_PRELOAD_NEXT_ITEMS = 4
+MODAL_PRELOAD_PREVIOUS_ITEMS = 1
 # Clips whose audio is warmed on the server and preloaded by the browser ahead
 # of the reviewer (whole files, so fewer than the spectrogram images).
 AUDIO_PREFETCH_NEXT_ITEMS = 2
@@ -76,7 +82,7 @@ def _collect_modal_prefetch_neighbors(
         for item in source_items
         if isinstance(item, dict) and item.get("item_id")
     }
-    neighbors = []
+    neighbors = []  # (clips away, clip)
     for candidate_index in candidate_indices:
         if candidate_index < 0 or candidate_index >= len(item_ids):
             continue
@@ -86,7 +92,7 @@ def _collect_modal_prefetch_neighbors(
         else:
             candidate = source_by_id.get(candidate_id)
         if isinstance(candidate, dict):
-            neighbors.append(candidate)
+            neighbors.append((candidate_index - current_index, candidate))
     return neighbors
 
 
@@ -487,13 +493,10 @@ def register_modal_lifecycle_navigation_callbacks(
             verify=verify_color_max,
             explore=explore_color_max,
         )
-        active_range = resolve_active_spectrogram_range(source_item, cfg, ranges_state)
-        if active_range:
-            cfg = config_for_spectrogram_range(cfg, active_range)
-            y_axis_min_hz = active_range["freq_min_hz"]
-            y_axis_max_hz = active_range["freq_max_hz"]
-        page_y_axis_min_hz = y_axis_min_hz
-        page_y_axis_max_hz = y_axis_max_hz
+        page_cfg = cfg
+        cfg, page_y_axis_min_hz, page_y_axis_max_hz = resolve_clip_display(
+            source_item, page_cfg, ranges_state, y_axis_min_hz, y_axis_max_hz
+        )
         page_display_color_min = page_color_min
         page_display_color_max = page_color_max
         display_cfg = (cfg or {}).get("display", {})
@@ -517,20 +520,26 @@ def register_modal_lifecycle_navigation_callbacks(
         effective_color_min = page_display_color_min if use_page_color_range else color_min
         effective_color_max = page_display_color_max if use_page_color_range else color_max
         modal_image_width, modal_image_height = resolve_modal_image_target(modal_viewport)
-        modal_image_source = None
-        if use_full_resolution_modal_image(cfg, y_axis_scale):
-            modal_image_source = build_modal_image_request_src(
-                source_item,
-                cfg=cfg,
+
+        def modal_image_src(item, item_cfg, item_y_min_hz, item_y_max_hz):
+            if not use_full_resolution_modal_image(item_cfg, y_axis_scale):
+                return None
+            return build_modal_image_request_src(
+                item,
+                cfg=item_cfg,
                 colormap=colormap,
                 y_axis_scale=y_axis_scale,
-                y_axis_min_hz=page_y_axis_min_hz,
-                y_axis_max_hz=page_y_axis_max_hz,
+                y_axis_min_hz=item_y_min_hz,
+                y_axis_max_hz=item_y_max_hz,
                 color_min=effective_color_min,
                 color_max=effective_color_max,
                 max_width=modal_image_width,
                 max_height=modal_image_height,
             )
+
+        modal_image_source = modal_image_src(
+            source_item, cfg, page_y_axis_min_hz, page_y_axis_max_hz
+        )
         fig, spectrogram = create_item_spectrogram_figure(
             source_item,
             cfg,
@@ -568,53 +577,52 @@ def register_modal_lifecycle_navigation_callbacks(
             }
         )
         fig.update_layout(meta=figure_meta)
-        modal_neighbors = []
+        preload_clips = []
         if is_modal_prefetch_enabled(cfg):
-            modal_neighbors = _collect_modal_prefetch_neighbors(
+            for distance, neighbor in _collect_modal_prefetch_neighbors(
                 mode,
                 item_id,
                 page_item_ids,
                 source_items,
                 verify_data_cache_key,
-            )
-            prefetch_page_modal_spectrograms_in_background(
-                modal_neighbors,
-                cfg,
-                y_axis_min_hz=page_y_axis_min_hz,
-                y_axis_max_hz=page_y_axis_max_hz,
-            )
-            if modal_image_source and not uses_tiled_modal_raster:
-                prefetch_modal_images_in_background(
-                    modal_neighbors,
-                    cfg,
-                    colormap=colormap,
-                    y_axis_scale=y_axis_scale,
-                    y_axis_min_hz=page_y_axis_min_hz,
-                    y_axis_max_hz=page_y_axis_max_hz,
-                    color_min=effective_color_min,
-                    color_max=effective_color_max,
-                    max_width=modal_image_width,
-                    max_height=modal_image_height,
+            ):
+                neighbor_display = resolve_clip_display(
+                    neighbor, page_cfg, ranges_state, y_axis_min_hz, y_axis_max_hz
                 )
-        if modal_image_source and modal_neighbors and not uses_tiled_modal_raster:
-            prefetch_urls = [
-                build_modal_image_request_src(
+                priority = PRIORITY_NEXT_CLIP if distance == 1 else PRIORITY_NEARBY_CLIP
+                sources_url = None
+                if not uses_tiled_modal_raster:
+                    sources_url = modal_image_sources_url(
+                        modal_image_src(neighbor, *neighbor_display), neighbor_display[0]
+                    )
+                if not sources_url:
+                    prefetch_modal_spectrogram_in_background(
+                        neighbor,
+                        neighbor_display[0],
+                        y_axis_min_hz=neighbor_display[1],
+                        y_axis_max_hz=neighbor_display[2],
+                        priority=priority,
+                    )
+                    continue
+                panel_images = list_range_panel_images(
                     neighbor,
-                    cfg=cfg,
+                    page_cfg,
+                    ranges_state,
                     colormap=colormap,
                     y_axis_scale=y_axis_scale,
-                    y_axis_min_hz=page_y_axis_min_hz,
-                    y_axis_max_hz=page_y_axis_max_hz,
-                    color_min=effective_color_min,
-                    color_max=effective_color_max,
-                    max_width=modal_image_width,
-                    max_height=modal_image_height,
+                    color_min=color_min,
+                    color_max=color_max,
+                    viewport=modal_viewport,
                 )
-                for neighbor in modal_neighbors
-            ]
-            figure_meta = dict(fig.layout.meta or {})
-            figure_meta["prefetch_image_urls"] = prefetch_urls
-            fig.update_layout(meta=figure_meta)
+                # Drawn on the server now; the browser fetches the nearest ones
+                # once the clip on screen has loaded (modal_preload.js).
+                prepare_images_in_background([sources_url, *panel_images], priority=priority)
+                if -MODAL_PRELOAD_PREVIOUS_ITEMS <= distance <= MODAL_PRELOAD_NEXT_ITEMS:
+                    preload_clips.append(
+                        {"distance": distance, "sources_url": sources_url, "images": panel_images}
+                    )
+        if preload_clips:
+            fig.update_layout(meta={**dict(fig.layout.meta or {}), "preload_clips": preload_clips})
         modal_boxes = _build_modal_boxes_from_item(source_item)
         fig = _apply_modal_boxes_to_figure(fig, modal_boxes)
         placeholder_min, placeholder_max, colorbar_hint = build_modal_colorbar_ui(fig)

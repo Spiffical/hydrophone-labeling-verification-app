@@ -50,8 +50,8 @@ These audio measurements are current-state diagnostics, not before/after FFT spe
 | 1 | Label and explore datasets live in browser stores. Modal opening, saves and several other callbacks accept these complete datasets as State, including stores belonging to inactive modes. `lifecycle_navigation_callbacks.py`, `editor_save_callbacks.py`, `bbox_sync_callbacks.py`. | Move label/explore datasets to a session-scoped server repository with ID lookup, following the existing verification cache pattern. Send item IDs, current drafts, revisions and visible-page summaries. Test concurrent sessions, reload, tab switching, unsaved navigation and cache eviction before adoption. |
 | 1 | Changing colormap, frequency range or contrast still calls `create_item_spectrogram_figure` and returns the full heatmap. `modal/view_callbacks.py:update_modal_view`. | Patch display-only properties when source data is unchanged. Account explicitly for log-axis coordinates, image fallback and uint16 transport, where contrast changes can require re-encoding data. Preserve auto/manual limits, box coordinates and zoom behavior. |
 | 1 | Replacing `modal-item-actions.children` recreates dynamic buttons/dropdowns. Browser traces show multiple resulting callbacks immediately returning HTTP 204, including profile guards, note/save handlers and editor handlers. Drawing a box also refreshes actions both from the box store and the synchronized item. | Keep the action panel mounted and update individual rows/disabled states. Consolidate redundant triggers and gate unchanged updates in the browser before requests are sent. Preserve server-side profile validation and unsaved-change safeguards. |
-| 1 | Caches are limited by item count, not bytes. Default capacity is 75 spectrograms per matrix cache. The measured broad-band example is 47.3 MB per PSD; 75 such PSDs alone would approach 3.5 GB, before Plotly copies, audio and another matrix cache. | Introduce byte budgets and cache telemetry, then bound pending prefetch work. Prioritize the visible page and requested modal; cancel queued work for obsolete pages/settings. Keep same-key request deduplication and avoid evicting a foreground computation immediately. |
-| 2 | Generated matrices/thumbnails are cached only in process memory, so restarts and evictions repeat work. MAT cache keys currently use paths rather than file modification signatures. `image_processing.py`. | Add an optional disk cache keyed by source identity/stat, FFT parameters and renderer version. Store exact numeric arrays and lossless thumbnails. Invalidate changed files; bound disk usage and write cache entries atomically. |
+| Done, December 2026 | Caches are limited by item count, not bytes. Default capacity is 75 spectrograms per matrix cache. The measured broad-band example is 47.3 MB per PSD; 75 such PSDs alone would approach 3.5 GB, before Plotly copies, audio and another matrix cache. | Introduce byte budgets and cache telemetry, then bound pending prefetch work. Prioritize the visible page and requested modal; cancel queued work for obsolete pages/settings. Keep same-key request deduplication and avoid evicting a foreground computation immediately. |
+| Done for pictures, December 2026 | Generated matrices/thumbnails are cached only in process memory, so restarts and evictions repeat work. MAT cache keys currently use paths rather than file modification signatures. `image_processing.py`. | Add an optional disk cache keyed by source identity/stat, FFT parameters and renderer version. Store exact numeric arrays and lossless thumbnails. Invalidate changed files; bound disk usage and write cache entries atomically. |
 | 2 | Verification filtering scans the dataset under a shared lock each time a page is requested; future-page prefetch calls filtering again for each page. Leaf classes and summary counts are also repeatedly recomputed. `verify_modal_cache.py`, `render_callbacks.py:_collect_verify_future_page_items`. | Cache ordered visible IDs by dataset revision, thresholds, class selection and status. Slice once for current/future pages; maintain summary counters on item updates. Validate all manual-review, rejected-label and status-filter cases. |
 | 2 | Slider drag readouts use server callbacks even though the calculation is local arithmetic. Audio controls also combine event listeners/observers with per-slider polling. `modal/view_callbacks.py`, `audio_controls.js`. | Move readout previews into clientside callbacks, keeping expensive figure changes on committed values. Coalesce animation-frame work and suspend polling for hidden/inactive controls. Test keyboard, touch, EQ and external value changes. |
 | 2 | Label saves read and rewrite a JSON document containing accumulated verification history. `label_operations.py:save_labels`. Work grows with dataset/history size and writes are serialized. | Profile real saved files before changing storage. For large deployments, use a transactional indexed store with explicit JSON import/export. Preserve history, locking and successful-save acknowledgement; do not hide incomplete disk writes behind optimistic success. |
@@ -79,3 +79,38 @@ Validation: 116 Python tests passed; four opt-in live HTTP tests were skipped. T
 For the next profiling pass, record click-to-visible and click-to-settled time separately, callback request/response bytes, cache hit/miss counts, pending prefetch jobs and peak resident memory. Use representative real recordings and datasets at several sizes; compare cold starts, warmed navigation, repeated edits and rapid page/settings changes. Investigate p95 latency and stale responses, not only average generation time.
 
 The approach follows Dash's documented [partial property updates](https://dash.plotly.com/partial-properties), [clientside callbacks](https://dash.plotly.com/clientside-callbacks) and [performance guidance](https://dash.plotly.com/performance). The findings and timings above come from this codebase and local measurements.
+
+## Loading speed — December 23, 2026
+
+Reviewers reach the dashboards over a slow link (about 1 MB/s), where most of the wait was downloads. This pass changes what is sent, when, and how often it is computed. Spectrogram values, picture pixels and recordings are unchanged.
+
+**Changes implemented**
+
+| Area | Change |
+|---|---|
+| Next and previous clip | `modal_preload.js` fetches the next clips' pictures and the start of their audio once the open clip is shown and playable, in the order they are likely to be needed. Clicks and playback that runs dry take the link back at once. |
+| Opening a clip | The picture is drawn for the size the plot will have, so it is not fetched twice. The raw matrix is fetched only for a contrast change, not on every open. |
+| Audio | A partly fetched recording is confirmed with `304` and continued instead of being sent again. |
+| Pictures | Palette PNGs with the same pixels and fewer bytes, kept in memory and on disk, confirmed with `304`. |
+| Server work | Memory limits in bytes, block-wise levels with exact percentiles, and background drawing that gives way to anyone waiting. |
+| Page load | Compressed responses and long-lived assets. |
+
+**Measured impact**
+
+Chrome on this Mac through a simulated 1 MB/s, 40 ms link, with synthetic 5-minute clips and empty server caches, two runs before and four after. These are not measurements of the live dashboards.
+
+| Step | MAT files, before | after | Generated from audio, before | after |
+|---|---:|---:|---:|---:|
+| First page of cards | 6.1–6.2 s | 3.9–4.0 s | 26–29 s | 9.8–11.0 s |
+| Open a clip | 4.8 s | 0.9–1.0 s | 22–23 s | 1.1–2.6 s |
+| Next, 1 s after the clip opened | 13.0–13.3 s | 0.5 s | 44 s | 2.3–2.4 s |
+| Next, after 10 s on the clip | 6.9 s | 0.5 s | 16 s | 0.5–0.6 s |
+| Audio ready, Next after 10 s | 5.1–5.2 s | 0.7–0.8 s | 16 s | 0.7–0.8 s |
+
+After a restart with its disk cache kept, the generated page took 4.0 s.
+
+**Checks**
+
+- 616 outputs (levels, axes, contrast, card and modal pictures, figures) from the old and new code were identical.
+- Recordings were byte-identical when served by both versions.
+- Before, opening a clip replaced the server's picture with one redrawn in the browser at contrast limits rounded to 0.01 dB, a colour difference of at most 4 in 255. The server's own picture now stays until the reviewer changes the contrast.

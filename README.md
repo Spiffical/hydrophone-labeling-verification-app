@@ -123,6 +123,20 @@ Use `--audio-transport mp3_cached` only if browser seeking is unreliable with or
 
 For high-rate recordings (such as 256 kHz hydrophone files) over a slow link, set `transport: flac_resampled` in the `audio` section. Players then get a lossless 24-bit FLAC resampled to `flac_sample_rate` (default 16000), cached in `cache_dir`, with the next clips prepared in advance. Everything below 7/8 of half that rate (7 kHz at 16000) plays unchanged, and the file is about 12 times smaller than a 256 kHz original. Use it only for low-frequency calls such as fin whales and knocks: clicks and whistles need the original. Spectrograms are always made from the original files.
 
+## Loading Speed
+
+The dashboard fetches what a reviewer is likely to open next, always after what is on screen: the next clips' spectrograms and the start of their audio, then the rest of the recordings. The server draws those pictures while nobody is waiting for one. Pictures are lossless and recordings are sent as they are (unless `audio.transport` says otherwise), so none of this changes what reviewers see or hear.
+
+The `cache` section of the config sets the limits:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `max_memory_mb` | 2048 | Memory for spectrograms and pictures. Lower it on a machine shared with other servers. |
+| `render_cache_mb` | 1024 | Disk space for pictures, kept between restarts; `0` turns it off. Nothing is written when the disk has under 2 GB free. |
+| `render_cache_dir` | `~/.cache/hydrophone-labeling-verification/renders` | Where they are kept. Dashboards can share it. A changed recording, setting or app version makes new pictures; the longest-unused go first. |
+| `prefetch_enabled` | `true` | Draw this page's and the next page's cards ahead of time. |
+| `prefetch_pages` | 1 | How many pages ahead. |
+
 ## Prediction Format
 
 Predictions and saved labels use the unified JSON format. See:

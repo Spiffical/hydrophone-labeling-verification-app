@@ -34,7 +34,7 @@ def test_verify_page_info_identifies_page_numbers():
 def test_modal_prefetch_defaults_on_for_existing_mat_spectrograms():
     cfg = {"spectrogram_render": {"source": "existing"}}
 
-    assert _prefetch_enabled(cfg) is False
+    assert _prefetch_enabled(cfg) is True
     assert _modal_prefetch_enabled(cfg) is True
     assert _modal_prefetch_enabled({"cache": {"modal_prefetch_enabled": False}}) is False
 
@@ -289,7 +289,8 @@ def test_audio_generated_pages_prefetch_filtered_future_items():
 
     assert [item["item_id"] for item in future_items] == ["clip-1", "clip-2"]
     assert _prefetch_enabled({"spectrogram_render": {"source": "audio_generated"}}) is True
-    assert _prefetch_enabled({"spectrogram_render": {"source": "existing"}}) is False
+    # Drawn ahead only while nobody waits (test_background_render.py), so on for both.
+    assert _prefetch_enabled({"spectrogram_render": {"source": "existing"}}) is True
     assert _prefetch_enabled(
         {
             "cache": {"prefetch_enabled": True},
@@ -297,7 +298,8 @@ def test_audio_generated_pages_prefetch_filtered_future_items():
         }
     ) is True
     assert _prefetch_enabled({"cache": {"prefetch_enabled": False}}) is False
-    assert _compute_prefetch_pages_ahead({"cache": {"max_size": 75}}, 25) == 2
+    assert _compute_prefetch_pages_ahead({"cache": {"max_size": 75}}, 25) == 1
+    assert _compute_prefetch_pages_ahead({"cache": {"max_size": 75, "prefetch_pages": 5}}, 25) == 2
     assert _compute_prefetch_pages_ahead(
         {
             "cache": {"max_size": 75},

@@ -2,6 +2,7 @@
 
 import logging
 import os
+from functools import partial
 
 from app.callbacks.common.debug import (
     bbox_debug as _bbox_debug,
@@ -17,6 +18,7 @@ from app.callbacks.common.profile_guard import (
 )
 from app.callbacks.common.register_helpers import (
     build_grid as _build_grid_helper,
+    prepare_page_in_background,
     build_persist_modal_item_before_exit as _build_persist_modal_item_before_exit,
     build_require_complete_profile as _build_require_complete_profile,
 )
@@ -86,10 +88,6 @@ from app.services.verify_filter_tree import (
 from app.utils.data_loading import load_dataset
 from app.utils.image_processing import (
     estimate_page_audio_generation_work,
-    prefetch_page_modal_spectrograms_in_background,
-    prefetch_page_images_in_background,
-    schedule_modal_prefetch_for_future_pages,
-    schedule_prefetch_for_future_pages,
     set_auto_contrast,
     set_cache_sizes,
     set_display_processing,
@@ -155,10 +153,6 @@ def register_callbacks(app, config):
         "set_auto_contrast": set_auto_contrast,
         "set_display_processing": set_display_processing,
         "estimate_page_audio_generation_work": estimate_page_audio_generation_work,
-        "schedule_specgen_prefetch_for_current_page_images": prefetch_page_images_in_background,
-        "schedule_specgen_prefetch_for_future_pages": schedule_prefetch_for_future_pages,
-        "schedule_modal_prefetch_for_current_page_spectrograms": prefetch_page_modal_spectrograms_in_background,
-        "schedule_modal_prefetch_for_future_pages": schedule_modal_prefetch_for_future_pages,
         "reset_profile_on_start": _RESET_PROFILE_ON_START,
         "profile_required_message": _PROFILE_REQUIRED_MESSAGE,
         "profile_name_email": _profile_name_email,
@@ -170,6 +164,7 @@ def register_callbacks(app, config):
         "resolve_tab_data_dir": _resolve_tab_data_dir,
         "tab_data_snapshot": _tab_data_snapshot,
         "build_grid": _build_grid,
+        "prepare_page": partial(prepare_page_in_background, get_item_image_src=get_item_image_src),
         "create_folder_display": _create_folder_display,
         "filter_predictions": _filter_predictions,
         "predicted_labels_match_filter": _predicted_labels_match_filter,

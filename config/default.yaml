@@ -34,6 +34,16 @@ display:
 
 cache:
   max_size: 75
+  # Memory for spectrograms and their pictures, whatever max_size allows.
+  max_memory_mb: 2048
+  # Pictures kept on disk, so clips seen before open at once after a restart.
+  # 0 keeps none. Several dashboards can share the folder; the default is
+  # ~/.cache/hydrophone-labeling-verification/renders.
+  render_cache_mb: 1024
+  # render_cache_dir: /path/with/space
+  # Draw this page, the next one and nearby clips while nobody is waiting.
+  # prefetch_enabled: true
+  # prefetch_pages: 1
 
 audio:
   # direct: serve the original source file; mp3_cached is an explicit fallback for browser seeking.

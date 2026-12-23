@@ -12,6 +12,7 @@ from app.defaults import (
     DEFAULT_ITEMS_PER_PAGE,
 )
 from app.utils.audio_transport import AUDIO_TRANSPORTS, normalize_audio_transport
+from app.utils.http_performance import QuickRequestHandler
 from app.main import create_app
 
 
@@ -302,7 +303,10 @@ def main():
     print("\nPress Ctrl+C to stop the server")
     print()
     
-    app.run(debug=args.debug, host=args.host, port=args.port, threaded=True)
+    app.run(
+        debug=args.debug, host=args.host, port=args.port, threaded=True,
+        request_handler=QuickRequestHandler,
+    )
     
     return 0
 

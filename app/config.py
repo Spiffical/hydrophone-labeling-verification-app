@@ -13,6 +13,7 @@ from app.defaults import (
     DEFAULT_AUDIO_STALE_IF_ERROR,
     DEFAULT_AUDIO_STALE_WHILE_REVALIDATE,
     DEFAULT_CACHE_MAX_SIZE,
+    DEFAULT_CACHE_MEMORY_MB,
     DEFAULT_ITEMS_PER_PAGE,
     DEFAULT_MODAL_PAGE_SECONDS,
 )
@@ -23,6 +24,7 @@ from app.utils.audio_transport import DEFAULT_AUDIO_CACHE_DIR
 from app.utils.audio_transport import DEFAULT_AUDIO_FLAC_SAMPLE_RATE
 from app.utils.audio_transport import normalize_audio_transport
 from app.utils.audio_transport import normalize_flac_sample_rate
+from app.utils.render_disk_cache import DEFAULT_RENDER_CACHE_DIR, DEFAULT_RENDER_CACHE_MB
 
 
 def get_repo_root() -> str:
@@ -350,6 +352,15 @@ def get_config() -> Dict[str, Any]:
 
     cache_cfg = config.get("cache", {})
     cache_max_size = cache_cfg.get("max_size", DEFAULT_CACHE_MAX_SIZE)
+    cache_max_memory_mb = _coerce_non_negative_int(
+        cache_cfg.get("max_memory_mb", DEFAULT_CACHE_MEMORY_MB), DEFAULT_CACHE_MEMORY_MB
+    )
+    render_cache_mb = _coerce_non_negative_int(
+        cache_cfg.get("render_cache_mb", DEFAULT_RENDER_CACHE_MB), DEFAULT_RENDER_CACHE_MB
+    )
+    render_cache_dir = resolve_path(
+        cache_cfg.get("render_cache_dir") or DEFAULT_RENDER_CACHE_DIR, repo_root
+    )
     audio_cfg = config.get("audio", {}) if isinstance(config.get("audio"), dict) else {}
     audio_transport = normalize_audio_transport(
         args.audio_transport or audio_cfg.get("transport", DEFAULT_AUDIO_TRANSPORT)
@@ -464,7 +475,15 @@ def get_config() -> Dict[str, Any]:
         },
         "cache": {
             "max_size": cache_max_size,
+            "max_memory_mb": cache_max_memory_mb,
+            "render_cache_mb": render_cache_mb,
+            "render_cache_dir": render_cache_dir,
             "modal_prefetch_enabled": cache_cfg.get("modal_prefetch_enabled", True),
+            **{
+                name: cache_cfg[name]
+                for name in ("prefetch_enabled", "prefetch_pages")
+                if cache_cfg.get(name) is not None
+            },
         },
         "audio": {
             "transport": audio_transport,

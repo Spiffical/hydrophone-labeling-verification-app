@@ -356,6 +356,9 @@ def _spectrogram_view(item_id, view, index):
         "data-lazy-spectrogram": "true",
         "style": {"width": "100%", "cursor": "pointer"},
     }
+    if view.get("modal_sources_url"):
+        # Fetched when the pointer rests on the card (modal_preload.js).
+        image_props["data-modal-sources"] = view["modal_sources_url"]
     image = (
         html.Img(**image_props)
         if image_src

@@ -1,10 +1,10 @@
 import os
 from typing import Dict
-import base64
 
 import dash
 import dash_bootstrap_components as dbc
-from flask import Response, abort, redirect, request, send_file, url_for
+import numpy as np
+from flask import Response, abort, jsonify, redirect, request, send_file, url_for
 
 from app.layouts.main_layout import create_main_layout
 from app.callbacks import register_callbacks
@@ -24,13 +24,28 @@ from app.utils.audio_transport import (
     normalize_audio_transport,
     resolve_audio_delivery_path,
 )
+from app.utils.background_render import PRIORITY_THIS_PAGE
+from app.utils.http_performance import install_http_performance
 from app.utils.image_processing import (
     fit_modal_matrix_to_pixel_bounds,
-    generate_item_image_cached,
-    generate_item_modal_image_cached,
+    item_image_version,
+    render_item_image,
     resolve_item_modal_matrix,
 )
-from app.utils.image_utils import decode_item_image_request
+from app.utils.image_utils import (
+    MODAL_SOURCES_PATH,
+    ModalImageRequest,
+    decode_item_image_request,
+    item_image_request,
+    prepare_images_in_background,
+    resolve_modal_image_sources,
+)
+
+# A picture's URL names its clip and display settings, so a browser may show its
+# copy at once; it checks behind the scenes (ETag) that the file is unchanged.
+IMAGE_CACHE_CONTROL = "private, max-age=300, stale-while-revalidate=604800"
+# Clips a page may ask to have drawn ahead in one go.
+MAX_PREPARED_CLIPS = 48
 
 
 # Global audio search roots (updated on data load)
@@ -139,6 +154,16 @@ def _build_audio_response(audio_path, *, cache_max_age, stale_while_revalidate, 
         max_age=cache_max_age,
         etag=True,
     )
+    # A browser that already holds part of a recording asks for that part with the
+    # version it has. Werkzeug sends the bytes again whenever a range is named;
+    # HTTP has the version decide first (RFC 9110, 13.2.2), so say "unchanged".
+    if response.status_code == 206 and request.if_none_match.contains_weak(response.get_etag()[0] or ""):
+        unchanged = Response(status=304)
+        for name in ("ETag", "Last-Modified", "Date"):
+            if name in response.headers:
+                unchanged.headers[name] = response.headers[name]
+        response.close()
+        response = unchanged
     response.headers["Cache-Control"] = _build_cache_control_header(
         cache_max_age,
         stale_while_revalidate=stale_while_revalidate,
@@ -269,51 +294,29 @@ def create_app(config: Dict) -> dash.Dash:
             stale_if_error=audio_stale_if_error,
         )
 
+    def serve_picture(version, render):
+        response = Response(mimetype="image/png")
+        response.headers["Cache-Control"] = IMAGE_CACHE_CONTROL
+        if version:
+            response.set_etag(version)
+            if request.if_none_match.contains_weak(version):
+                response.status_code = 304
+                return response
+        image_bytes = render()
+        if not image_bytes:
+            abort(404)
+        response.set_data(image_bytes)
+        return response
+
     @app.server.route("/item-image/<token>")
     def serve_item_image(token):
         payload = decode_item_image_request(token)
         if not payload:
             abort(400)
-
-        item = {
-            "audio_path": payload.get("audio_path"),
-            "mat_path": payload.get("mat_path"),
-            "spectrogram_path": payload.get("spectrogram_path"),
-        }
-        cfg = {"spectrogram_render": payload.get("render_cfg") or {}}
-        colormap = str(payload.get("colormap") or "default")
-        y_axis_scale = str(payload.get("y_axis_scale") or "linear")
-        y_axis_min_hz = payload.get("y_axis_min_hz")
-        y_axis_max_hz = payload.get("y_axis_max_hz")
-        color_min = payload.get("color_min")
-        color_max = payload.get("color_max")
-
-        image_src = generate_item_image_cached(
-            item,
-            cfg,
-            colormap=colormap,
-            y_axis_scale=y_axis_scale,
-            y_axis_min_hz=y_axis_min_hz,
-            y_axis_max_hz=y_axis_max_hz,
-            color_min=color_min,
-            color_max=color_max,
-        )
-        if not image_src or not image_src.startswith("data:") or ";base64," not in image_src:
-            abort(404)
-
-        header, encoded = image_src.split(",", 1)
-        mime_type = header[5:].split(";", 1)[0] or "image/png"
-        try:
-            image_bytes = base64.b64decode(encoded)
-        except Exception:
-            abort(500)
-
-        return Response(
-            image_bytes,
-            mimetype=mime_type,
-            headers={
-                "Cache-Control": "private, max-age=300, stale-while-revalidate=60",
-            },
+        item, cfg, display = item_image_request(payload)
+        return serve_picture(
+            item_image_version(item, cfg, **display),
+            lambda: render_item_image(item, cfg, **display),
         )
 
     @app.server.route("/evidence-figure/<item_id>")
@@ -328,62 +331,40 @@ def create_app(config: Dict) -> dash.Dash:
 
     @app.server.route("/modal-image/<token>")
     def serve_modal_image(token):
-        payload = decode_item_image_request(token)
-        if not payload:
+        requested = ModalImageRequest(token, request.query_string.decode("utf-8", "replace"))
+        if not requested.payload:
             abort(400)
+        return serve_picture(requested.version(), requested.render)
 
-        item = {
-            "audio_path": payload.get("audio_path"),
-            "mat_path": payload.get("mat_path"),
-            "spectrogram_path": payload.get("spectrogram_path"),
-        }
-        cfg = {"spectrogram_render": payload.get("render_cfg") or {}}
-        image_src = generate_item_modal_image_cached(
-            item,
-            cfg,
-            colormap=str(payload.get("colormap") or "default"),
-            y_axis_scale=str(payload.get("y_axis_scale") or "linear"),
-            y_axis_min_hz=payload.get("y_axis_min_hz"),
-            y_axis_max_hz=payload.get("y_axis_max_hz"),
-            color_min=request.args.get("tile_zmin", default=payload.get("color_min"), type=float),
-            color_max=request.args.get("tile_zmax", default=payload.get("color_max"), type=float),
-            tile_row_start=request.args.get("tile_r0", type=int),
-            tile_row_end=request.args.get("tile_r1", type=int),
-            tile_column_start=request.args.get("tile_c0", type=int),
-            tile_column_end=request.args.get("tile_c1", type=int),
-            max_width=request.args.get("mw", type=int),
-            max_height=request.args.get("mh", type=int),
-        )
-        if not image_src or not image_src.startswith("data:image/png;base64,"):
-            abort(404)
-        try:
-            image_bytes = base64.b64decode(image_src.split(",", 1)[1])
-        except Exception:
-            abort(500)
-        return Response(
-            image_bytes,
-            mimetype="image/png",
-            headers={
-                "Cache-Control": "private, max-age=300, stale-while-revalidate=60",
-            },
-        )
+    @app.server.route(f"{MODAL_SOURCES_PATH}<token>")
+    def serve_modal_image_sources(token):
+        # Which images a clip's modal view will show, so they can be fetched early.
+        query = request.query_string.decode("utf-8", "replace")
+        response = jsonify(images=resolve_modal_image_sources(f"{MODAL_SOURCES_PATH}{token}?{query}"))
+        response.headers["Cache-Control"] = IMAGE_CACHE_CONTROL
+        return response
+
+    @app.server.route("/modal-image-prepare", methods=["POST"])
+    def prepare_modal_images():
+        # The clips on the page, to be drawn while nobody is waiting.
+        body = request.get_json(silent=True)
+        urls = body.get("urls") if isinstance(body, dict) else None
+        if not isinstance(urls, list):
+            abort(400)
+        prepare_images_in_background(urls[:MAX_PREPARED_CLIPS], priority=PRIORITY_THIS_PAGE)
+        return Response(status=204)
 
     @app.server.route("/modal-data/<token>")
     def serve_modal_data(token):
         payload = decode_item_image_request(token)
         if not payload:
             abort(400)
-        item = {
-            "audio_path": payload.get("audio_path"),
-            "mat_path": payload.get("mat_path"),
-            "spectrogram_path": payload.get("spectrogram_path"),
-        }
-        cfg = {"spectrogram_render": payload.get("render_cfg") or {}}
+        item, cfg, display = item_image_request(payload)
         matrix = resolve_item_modal_matrix(
             item,
             cfg,
-            y_axis_min_hz=payload.get("y_axis_min_hz"),
-            y_axis_max_hz=payload.get("y_axis_max_hz"),
+            y_axis_min_hz=display["y_axis_min_hz"],
+            y_axis_max_hz=display["y_axis_max_hz"],
         )
         if matrix is None or matrix.ndim != 2:
             abort(404)
@@ -405,15 +386,23 @@ def create_app(config: Dict) -> dash.Dash:
         )
         matrix = matrix.astype("<f4", copy=False)
         rows, columns = matrix.shape
+        dtype = "float32-le"
+        data = matrix.tobytes(order="C")
+        if request.args.get("enc") == "shuffle":
+            # Each value's first bytes together, then the second ones and so on:
+            # the same numbers, which then compress by about a third.
+            dtype = "float32-le-shuffled"
+            data = np.frombuffer(data, dtype=np.uint8).reshape(-1, 4).T.tobytes()
         return Response(
-            matrix.tobytes(order="C"),
+            data,
             mimetype="application/octet-stream",
             headers={
-                "Cache-Control": "private, max-age=300, stale-while-revalidate=60",
+                "Cache-Control": IMAGE_CACHE_CONTROL,
                 "X-Spectrogram-Rows": str(rows),
                 "X-Spectrogram-Columns": str(columns),
-                "X-Spectrogram-Dtype": "float32-le",
+                "X-Spectrogram-Dtype": dtype,
             },
         )
 
+    install_http_performance(app.server)
     return app

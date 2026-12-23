@@ -20,11 +20,8 @@ from app.services.verify_modal_cache import (
     get_verify_modal_summary,
     has_verify_modal_items,
 )
-from app.utils.image_processing import (
-    SPECTROGRAM_SOURCE_AUDIO_GENERATED,
-    get_spectrogram_render_settings,
-    is_modal_prefetch_enabled,
-)
+from app.utils.background_render import PRIORITY_NEXT_PAGE
+from app.utils.image_processing import is_modal_prefetch_enabled
 
 _SPECGEN_DEBUG = os.getenv("HYDRO_SPECGEN_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
 
@@ -73,14 +70,9 @@ def _prefetch_enabled(cfg):
     configured = cache_cfg.get("prefetch_enabled", cache_cfg.get("prefetch"))
     if configured is not None:
         return str(configured).strip().lower() not in {"0", "false", "no", "off"}
-
-    # Existing MAT-backed images are requested lazily by the browser. Prefetching
-    # them can leave stale modal/future-page renders ahead of a newly filtered
-    # first page because matplotlib rendering is serialized.
-    return (
-        get_spectrogram_render_settings(cfg).get("source")
-        == SPECTROGRAM_SOURCE_AUDIO_GENERATED
-    )
+    # Pictures are drawn ahead only while nobody is waiting for one, newest page
+    # first (background_render.py), so this cannot hold up a newly filtered page.
+    return True
 
 
 def _modal_prefetch_enabled(cfg):
@@ -107,10 +99,7 @@ def _compute_prefetch_pages_ahead(cfg, items_per_page):
         except (TypeError, ValueError):
             desired_pages = pages_by_capacity
         return min(desired_pages, pages_by_capacity)
-
-    if get_spectrogram_render_settings(cfg).get("source") == SPECTROGRAM_SOURCE_AUDIO_GENERATED:
-        return min(1, pages_by_capacity)
-    return pages_by_capacity
+    return min(1, pages_by_capacity)
 
 
 def _collect_verify_future_page_items(
@@ -145,17 +134,32 @@ def register_render_callbacks(
     app,
     *,
     _build_grid,
+    _prepare_page,
     _create_folder_display,
     _filter_predictions,
     _predicted_labels_match_filter,
     _extract_verify_leaf_classes,
     _build_verify_filter_paths,
     _normalize_verify_class_filter,
-    _schedule_specgen_prefetch_for_current_page_images,
-    _schedule_specgen_prefetch_for_future_pages,
-    _schedule_modal_prefetch_for_current_page_spectrograms,
-    _schedule_modal_prefetch_for_future_pages,
 ):
+    def prepare_pages(mode, page_items, future_items, cfg, spectrogram_ranges, items_per_page, **display):
+        """Draw this page's pictures and the next one's while nobody is waiting."""
+        wanted = {"images": _prefetch_enabled(cfg), "modal": _modal_prefetch_enabled(cfg)}
+        submitted = _prepare_page(page_items, cfg, spectrogram_ranges, **wanted, **display)
+        pages_ahead = _compute_prefetch_pages_ahead(cfg, items_per_page) if wanted["images"] else 0
+        future_submitted = 0
+        if pages_ahead > 0:
+            future_submitted = _prepare_page(
+                future_items(pages_ahead), cfg, spectrogram_ranges,
+                priority=PRIORITY_NEXT_PAGE, **wanted, **display,
+            )
+        if _SPECGEN_DEBUG and (submitted or future_submitted):
+            print(
+                f"[specgen-prefetch] mode={mode} current_submitted={submitted} "
+                f"pages_ahead={pages_ahead} submitted={future_submitted}",
+                flush=True,
+            )
+
     def _loading_path(text):
         return html.Span(text, className="loading-path-text")
 
@@ -344,76 +348,22 @@ def register_render_callbacks(
             lambda index: build_page_grid([page_items[index]]).children[0],
             update_card=lambda column: set_props(column.id, {"children": column.children}),
         )
-        prefetch_enabled = _prefetch_enabled(cfg)
-        modal_prefetch_enabled = _modal_prefetch_enabled(cfg)
-        current_page_submitted = 0
-        current_page_modal_submitted = 0
-        if prefetch_enabled:
-            current_page_submitted = _schedule_specgen_prefetch_for_current_page_images(
-                page_items,
-                cfg,
-                colormap=colormap,
-                y_axis_scale=y_axis_scale,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-                color_min=color_min,
-                color_max=color_max,
-            )
-        if modal_prefetch_enabled:
-            current_page_modal_submitted = _schedule_modal_prefetch_for_current_page_spectrograms(
-                page_items,
-                cfg,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-            )
-        if _SPECGEN_DEBUG and current_page_submitted:
-            print(
-                f"[specgen-prefetch] mode=label current_page={current_page} "
-                f"current_submitted={current_page_submitted}",
-                flush=True,
-            )
-        if _SPECGEN_DEBUG and current_page_modal_submitted:
-            print(
-                f"[modal-prefetch] mode=label current_page={current_page} "
-                f"current_submitted={current_page_modal_submitted}",
-                flush=True,
-            )
-        prefetch_pages = _compute_prefetch_pages_ahead(cfg, items_per_page) if prefetch_enabled else 0
-        if prefetch_pages > 0:
-            submitted = _schedule_specgen_prefetch_for_future_pages(
-                items,
-                current_page=current_page,
-                items_per_page=items_per_page,
-                cfg=cfg,
-                colormap=colormap,
-                y_axis_scale=y_axis_scale,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-                color_min=color_min,
-                color_max=color_max,
-                pages_ahead=prefetch_pages,
-            )
-            if _SPECGEN_DEBUG and submitted:
-                print(
-                    f"[specgen-prefetch] mode=label from_page={current_page} "
-                    f"pages_ahead={prefetch_pages} submitted={submitted}",
-                    flush=True,
-                )
-            modal_submitted = _schedule_modal_prefetch_for_future_pages(
-                items,
-                current_page=current_page,
-                items_per_page=items_per_page,
-                cfg=cfg,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-                pages_ahead=prefetch_pages,
-            )
-            if _SPECGEN_DEBUG and modal_submitted:
-                print(
-                    f"[modal-prefetch] mode=label from_page={current_page} "
-                    f"pages_ahead={prefetch_pages} submitted={modal_submitted}",
-                    flush=True,
-                )
+        prepare_pages(
+            "label",
+            page_items,
+            lambda pages: items[
+                (current_page + 1) * items_per_page:(current_page + 1 + pages) * items_per_page
+            ],
+            cfg,
+            spectrogram_ranges,
+            items_per_page,
+            colormap=colormap,
+            y_axis_scale=y_axis_scale,
+            y_axis_min_hz=y_axis_min_hz,
+            y_axis_max_hz=y_axis_max_hz,
+            color_min=color_min,
+            color_max=color_max,
+        )
         
         # Update folder displays with popover support for multiple folders
         data_root = summary.get("data_root", "")
@@ -713,43 +663,10 @@ def register_render_callbacks(
             lambda index: build_page_grid([page_items[index]]).children[0],
             update_card=lambda column: set_props(column.id, {"children": column.children}),
         )
-        prefetch_enabled = _prefetch_enabled(cfg)
-        modal_prefetch_enabled = _modal_prefetch_enabled(cfg)
-        current_page_submitted = 0
-        current_page_modal_submitted = 0
-        if prefetch_enabled:
-            current_page_submitted = _schedule_specgen_prefetch_for_current_page_images(
-                page_items,
-                cfg,
-                colormap=colormap,
-                y_axis_scale=y_axis_scale,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-                color_min=color_min,
-                color_max=color_max,
-            )
-        if modal_prefetch_enabled:
-            current_page_modal_submitted = _schedule_modal_prefetch_for_current_page_spectrograms(
-                page_items,
-                cfg,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-            )
-        if _SPECGEN_DEBUG and current_page_submitted:
-            print(
-                f"[specgen-prefetch] mode=verify current_page={current_page} "
-                f"current_submitted={current_page_submitted}",
-                flush=True,
-            )
-        if _SPECGEN_DEBUG and current_page_modal_submitted:
-            print(
-                f"[modal-prefetch] mode=verify current_page={current_page} "
-                f"current_submitted={current_page_modal_submitted}",
-                flush=True,
-            )
-        prefetch_pages = _compute_prefetch_pages_ahead(cfg, items_per_page) if prefetch_enabled else 0
-        if prefetch_pages > 0:
-            future_page_items = _collect_verify_future_page_items(
+        prepare_pages(
+            "verify",
+            page_items,
+            lambda pages: _collect_verify_future_page_items(
                 verify_cache_key,
                 thresholds,
                 selected_filters,
@@ -757,36 +674,18 @@ def register_render_callbacks(
                 current_page=current_page,
                 total_pages=total_pages,
                 items_per_page=items_per_page,
-                pages_ahead=prefetch_pages,
-            )
-            submitted = _schedule_specgen_prefetch_for_current_page_images(
-                future_page_items,
-                cfg,
-                colormap=colormap,
-                y_axis_scale=y_axis_scale,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-                color_min=color_min,
-                color_max=color_max,
-            )
-            if _SPECGEN_DEBUG and submitted:
-                print(
-                    f"[specgen-prefetch] mode=verify from_page={current_page} "
-                    f"pages_ahead={prefetch_pages} submitted={submitted}",
-                    flush=True,
-                )
-            modal_submitted = _schedule_modal_prefetch_for_current_page_spectrograms(
-                future_page_items,
-                cfg,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-            )
-            if _SPECGEN_DEBUG and modal_submitted:
-                print(
-                    f"[modal-prefetch] mode=verify from_page={current_page} "
-                    f"pages_ahead={prefetch_pages} submitted={modal_submitted}",
-                    flush=True,
-                )
+                pages_ahead=pages,
+            ),
+            cfg,
+            spectrogram_ranges,
+            items_per_page,
+            colormap=colormap,
+            y_axis_scale=y_axis_scale,
+            y_axis_min_hz=y_axis_min_hz,
+            y_axis_max_hz=y_axis_max_hz,
+            color_min=color_min,
+            color_max=color_max,
+        )
         
         data_root = (
             summary.get("data_root")
@@ -923,76 +822,22 @@ def register_render_callbacks(
             cfg,
             spectrogram_ranges,
         )
-        prefetch_enabled = _prefetch_enabled(cfg)
-        modal_prefetch_enabled = _modal_prefetch_enabled(cfg)
-        current_page_submitted = 0
-        current_page_modal_submitted = 0
-        if prefetch_enabled:
-            current_page_submitted = _schedule_specgen_prefetch_for_current_page_images(
-                page_items,
-                cfg,
-                colormap=colormap,
-                y_axis_scale=y_axis_scale,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-                color_min=color_min,
-                color_max=color_max,
-            )
-        if modal_prefetch_enabled:
-            current_page_modal_submitted = _schedule_modal_prefetch_for_current_page_spectrograms(
-                page_items,
-                cfg,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-            )
-        if _SPECGEN_DEBUG and current_page_submitted:
-            print(
-                f"[specgen-prefetch] mode=explore current_page={current_page} "
-                f"current_submitted={current_page_submitted}",
-                flush=True,
-            )
-        if _SPECGEN_DEBUG and current_page_modal_submitted:
-            print(
-                f"[modal-prefetch] mode=explore current_page={current_page} "
-                f"current_submitted={current_page_modal_submitted}",
-                flush=True,
-            )
-        prefetch_pages = _compute_prefetch_pages_ahead(cfg, items_per_page) if prefetch_enabled else 0
-        if prefetch_pages > 0:
-            submitted = _schedule_specgen_prefetch_for_future_pages(
-                items,
-                current_page=current_page,
-                items_per_page=items_per_page,
-                cfg=cfg,
-                colormap=colormap,
-                y_axis_scale=y_axis_scale,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-                color_min=color_min,
-                color_max=color_max,
-                pages_ahead=prefetch_pages,
-            )
-            if _SPECGEN_DEBUG and submitted:
-                print(
-                    f"[specgen-prefetch] mode=explore from_page={current_page} "
-                    f"pages_ahead={prefetch_pages} submitted={submitted}",
-                    flush=True,
-                )
-            modal_submitted = _schedule_modal_prefetch_for_future_pages(
-                items,
-                current_page=current_page,
-                items_per_page=items_per_page,
-                cfg=cfg,
-                y_axis_min_hz=y_axis_min_hz,
-                y_axis_max_hz=y_axis_max_hz,
-                pages_ahead=prefetch_pages,
-            )
-            if _SPECGEN_DEBUG and modal_submitted:
-                print(
-                    f"[modal-prefetch] mode=explore from_page={current_page} "
-                    f"pages_ahead={prefetch_pages} submitted={modal_submitted}",
-                    flush=True,
-                )
+        prepare_pages(
+            "explore",
+            page_items,
+            lambda pages: items[
+                (current_page + 1) * items_per_page:(current_page + 1 + pages) * items_per_page
+            ],
+            cfg,
+            spectrogram_ranges,
+            items_per_page,
+            colormap=colormap,
+            y_axis_scale=y_axis_scale,
+            y_axis_min_hz=y_axis_min_hz,
+            y_axis_max_hz=y_axis_max_hz,
+            color_min=color_min,
+            color_max=color_max,
+        )
         ui_ready = _ui_ready_payload(data, page_items, current_page)
         if _SPECGEN_DEBUG:
             print(

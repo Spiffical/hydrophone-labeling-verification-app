@@ -3,6 +3,13 @@
 from dash import html
 import dash_bootstrap_components as dbc
 
+from app.services.spectrogram_ranges import (
+    config_for_spectrogram_range,
+    resolve_active_spectrogram_range,
+    resolve_visible_spectrogram_ranges,
+)
+from app.utils.image_utils import build_modal_image_request_src, resolve_modal_image_target
+
 
 def create_folder_display(display_text, folders_list, data_root, popover_id):
     """Create a folder display — hoverable popover if multiple folders, plain text if single."""
@@ -234,3 +241,49 @@ def build_modal_contrast_ui(
         "color_manual_min": _round_color_input_value(color_slider_value[0]),
         "color_manual_max": _round_color_input_value(color_slider_value[1]),
     }
+
+
+# Pixel height of the spectrograms above and below the main one.
+RANGE_PANEL_IMAGE_HEIGHT = 520
+
+
+def build_range_panel_image_src(
+    item, range_cfg, range_spec, *, colormap, y_axis_scale, color_min, color_max, viewport
+):
+    """The image of one of the frequency ranges shown beside the main spectrogram."""
+    width, _height = resolve_modal_image_target(viewport)
+    return build_modal_image_request_src(
+        item,
+        cfg=range_cfg,
+        colormap=colormap or "default",
+        y_axis_scale=y_axis_scale or "linear",
+        y_axis_min_hz=range_spec["freq_min_hz"],
+        y_axis_max_hz=range_spec["freq_max_hz"],
+        color_min=color_min,
+        color_max=color_max,
+        max_width=min(width or 1200, 1400),
+        max_height=RANGE_PANEL_IMAGE_HEIGHT,
+    )
+
+
+def list_range_panel_images(
+    item, cfg, ranges_state, *, colormap, y_axis_scale, color_min, color_max, viewport
+):
+    """The images render_modal_visible_ranges will show for a clip, besides the
+    main spectrogram, so they can be fetched before the clip is opened."""
+    visible = resolve_visible_spectrogram_ranges(item, cfg, ranges_state)
+    active = resolve_active_spectrogram_range(item, cfg, ranges_state)
+    return [
+        build_range_panel_image_src(
+            item,
+            cfg if spec["id"] == "configured-range" else config_for_spectrogram_range(cfg, spec),
+            spec,
+            colormap=colormap,
+            y_axis_scale=y_axis_scale,
+            color_min=color_min,
+            color_max=color_max,
+            viewport=viewport,
+        )
+        for spec in visible
+        if active is None or spec["id"] != active["id"]
+    ]

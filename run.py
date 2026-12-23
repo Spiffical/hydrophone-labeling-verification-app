@@ -8,6 +8,7 @@ from pathlib import Path
 
 from app.config import get_config
 from app.main import create_app
+from app.utils.http_performance import QuickRequestHandler
 
 
 def find_free_port(preferred: int = 8050) -> int:
@@ -51,7 +52,7 @@ def main():
     if port != preferred_port:
         print(f"Port {preferred_port} in use, switching to {port}")
 
-    app.run(debug=False, host=host, port=port, threaded=True)
+    app.run(debug=False, host=host, port=port, threaded=True, request_handler=QuickRequestHandler)
 
 
 if __name__ == "__main__":

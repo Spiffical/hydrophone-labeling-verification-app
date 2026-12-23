@@ -13,9 +13,11 @@ def register_modal_audio_callbacks(app):
         """
         function(trigger) {
             if (window.dash_clientside && window.dash_clientside.namespace) {
-                setTimeout(function() {
-                    window.dash_clientside.namespace.initializeAudioPlayers();
-                }, 150);
+                // Once the new players are in the page, so their audio starts loading
+                // straight away; again a little later for any drawn after that.
+                var start = window.dash_clientside.namespace.initializeAudioPlayers;
+                requestAnimationFrame(function() { requestAnimationFrame(start); });
+                setTimeout(start, 150);
             }
             return '';
         }

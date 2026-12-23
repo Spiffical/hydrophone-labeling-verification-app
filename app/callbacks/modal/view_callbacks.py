@@ -11,6 +11,7 @@ from app.callbacks.common.debug import perf_debug
 from app.callbacks.modal.display_helpers import (
     build_modal_colorbar_ui,
     build_modal_contrast_ui,
+    build_range_panel_image_src,
     resolve_mode_value,
     resolve_mode_y_axis_limits,
 )
@@ -213,8 +214,6 @@ def register_modal_view_callbacks(
         if active_range is None:
             return "", "", [], [], f"{base_section_class} spectrogram-range-section--single", True
 
-        width, _height = resolve_modal_image_target(modal_viewport)
-        panel_width = min(width or 1200, 1400)
         active_layout = (
             active_figure.get("layout", {}) if isinstance(active_figure, dict) else {}
         )
@@ -254,17 +253,15 @@ def register_modal_view_callbacks(
                 if range_spec["id"] == "configured-range"
                 else config_for_spectrogram_range(cfg, range_spec)
             )
-            image_src = build_modal_image_request_src(
+            image_src = build_range_panel_image_src(
                 modal_item,
-                cfg=range_cfg,
-                colormap=colormap or "default",
-                y_axis_scale=y_axis_scale or "linear",
-                y_axis_min_hz=range_spec["freq_min_hz"],
-                y_axis_max_hz=range_spec["freq_max_hz"],
+                range_cfg,
+                range_spec,
+                colormap=colormap,
+                y_axis_scale=y_axis_scale,
                 color_min=color_min,
                 color_max=color_max,
-                max_width=panel_width,
-                max_height=520,
+                viewport=modal_viewport,
             )
             freq_min_hz = float(range_spec["freq_min_hz"])
             freq_max_hz = float(range_spec["freq_max_hz"])
